@@ -10,7 +10,7 @@ Follow this playbook whenever creating, refining, visually verifying, importing,
 ## 1. Non-Negotiable Safety, Hygiene & Timeshare Rules
 1. **100% Vanilla + Scratch Geometry Only:** Never import or derive from Nexus Mods or third-party meshes/textures. Extract vanilla donor `.mesh`/`.app`/`.ent`/`.rig` from `<GameDir>` into `%TEMP%\<project>_blender_work\donors\` (read-only) and author all custom parts procedurally in reproducible `bpy` scripts.
 2. **Blender MCP Safety:** Never call `bpy.ops.wm.read_factory_settings()` (kills the MCP server). Clear scenes by removing objects/collections/orphan datablocks.
-3. **Host Timeshare (`tools/cp_lock.ps1`):**
+3. **Host Timeshare (`tools/cp_lock.ps1` -> `../cp-devkit/tools/cp_lock.ps1`):**
    - Prefer headless `blender.exe --background --python <script.py>` under `-LockProfile blender_headless_cpu` for batch parametric builds & renders (zero GPU/desktop contention with live game tests in sibling repos).
    - For interactive `blender_blender` MCP sessions, acquire `cp_lock.ps1 hold -LockProfile blender_mcp_session -Worktree "." -AcquireTimeoutSeconds 600 -MaxRunSeconds 900` and release immediately when done (respects `HUMAN_PAUSE` exit `20` and Option 1 direct-launch unmanaged `Cyberpunk2077.exe` + 30s post-exit human cooldown exit `21`; CPU-only `blender_headless_cpu` and `wkit_export_import` run unimpeded).
    - Wrap all WolvenKit CLI operations in `cp_lock.ps1 run -LockProfile wkit_export_import -Worktree "<Worktree>" -AcquireTimeoutSeconds 600 -MaxRunSeconds 900` using PowerShell array syntax `& .\tools\cp_lock.ps1 run ... -Command @("powershell.exe", ...)`. Never nest `cp_lock.ps1 run` inside an active `hold`.

@@ -1,0 +1,779 @@
+<#
+.SYNOPSIS
+    Guarded, content-hashed mod deployment helper for Cyberpunk 2077 (Patch 2.51).
+
+.DESCRIPTION
+    Canonical unified deployment script hosted in cp-devkit\tools\deploy_to_gamedir.ps1.
+    Mirrors r6\scripts\<ModFolderName> and r6\tweaks\<ModFolderName>, syncs allowlisted
+    <ArchivePrefix>*.archive and <ArchivePrefix>*.xl files (skipping unchanged SHA-256),
+    removes stale <ArchivePrefix>*.archive and <ArchivePrefix>*.xl files without touching
+    other mods, copies only init.lua + scenarios.lua into the CET dev harness folder while
+    preserving db.sqlite3, live_debug.txt, config.json, and *.log, tracks deployment with
+    a per-mod marker (.cp_deployed_marker_<ModFolderName>.json) plus full destination
+    integrity verification, supports -Uninstall, and guards against -IncompatibleModNames
+    (optionally cleaning them with -RemoveIncompatibleMods while preserving CET state).
+#>
+
+[CmdletBinding()]
+param(
+    [string]$SourceDir = '',
+    [string]$GameDir = '',
+
+    [string]$ModFolderName = '',
+    [string]$CetModName = '',
+    [string]$ArchivePrefix = '',
+    [string]$GameProcessName = 'Cyberpunk2077',
+    [string]$BrokerRoot = '',
+    [string]$SavedGamesDir = '',
+    [int]$CooldownSeconds = 30,
+    [switch]$Force,
+    [switch]$DryRun,
+    [switch]$Uninstall,
+    [string[]]$IncompatibleModNames = @(),
+    [switch]$RemoveIncompatibleMods
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($ModFolderName)) {
+    throw 'Missing required -ModFolderName parameter.'
+}
+if ([string]::IsNullOrWhiteSpace($CetModName)) {
+    $CetModName = $ModFolderName + 'Dev'
+}
+if ([string]::IsNullOrWhiteSpace($ArchivePrefix)) {
+    $ArchivePrefix = $ModFolderName
+}
+
+function Assert-SafeToken {
+    param(
+        [string]$Value,
+        [string]$ParamName
+    )
+    if ([string]::IsNullOrWhiteSpace($Value) -or ($Value -notmatch '^[A-Za-z0-9_]+$')) {
+        throw "Invalid -$ParamName '$Value': must be non-empty and match ^[A-Za-z0-9_]+$."
+    }
+}
+
+function Normalize-FullDir {
+    param([string]$Path)
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+}
+
+function Assert-StrictChildDir {
+    param(
+        [string]$ParentDir,
+        [string]$ChildDir,
+        [string]$Label
+    )
+    $pNorm = Normalize-FullDir $ParentDir
+    $cNorm = Normalize-FullDir $ChildDir
+    $cParent = Normalize-FullDir ([System.IO.Path]::GetDirectoryName($cNorm))
+    if (-not $cParent.Equals($pNorm, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path safety violation for ${Label}: '$cNorm' is not a direct child of '$pNorm'."
+    }
+}
+
+function Get-FileSha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $hash = $sha.ComputeHash($fs)
+        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToUpperInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
+function Get-StringSha256Hex {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToUpperInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Write-AtomicFileCopy {
+    param(
+        [string]$SrcPath,
+        [string]$DstPath
+    )
+    $parent = [System.IO.Path]::GetDirectoryName($DstPath)
+    if (-not [System.IO.Directory]::Exists($parent)) {
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    }
+    $tmp = "{0}.tmp.{1}.{2}" -f $DstPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+    [System.IO.File]::Copy($SrcPath, $tmp, $true)
+    try {
+        $maxAttempts = 5
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                if ([System.IO.File]::Exists($DstPath)) {
+                    [System.IO.File]::Replace($tmp, $DstPath, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($tmp, $DstPath)
+                }
+                return
+            } catch [System.IO.IOException] {
+                if ($attempt -eq $maxAttempts) { throw }
+                Start-Sleep -Milliseconds (50 * $attempt)
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) {
+            try { [System.IO.File]::Delete($tmp) } catch {}
+        }
+    }
+}
+
+function Write-AtomicText {
+    param(
+        [string]$DstPath,
+        [string]$Content
+    )
+    $parent = [System.IO.Path]::GetDirectoryName($DstPath)
+    if (-not [System.IO.Directory]::Exists($parent)) {
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    }
+    $tmp = "{0}.tmp.{1}.{2}" -f $DstPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
+    try {
+        $maxAttempts = 5
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                if ([System.IO.File]::Exists($DstPath)) {
+                    [System.IO.File]::Replace($tmp, $DstPath, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($tmp, $DstPath)
+                }
+                return
+            } catch [System.IO.IOException] {
+                if ($attempt -eq $maxAttempts) { throw }
+                Start-Sleep -Milliseconds (50 * $attempt)
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) {
+            try { [System.IO.File]::Delete($tmp) } catch {}
+        }
+    }
+}
+
+function Get-JsonProp {
+    param([object]$Obj, [string]$Name, [object]$Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $Default }
+    return $p.Value
+}
+
+function Invoke-RobocopyMirror {
+    param(
+        [string]$SrcDir,
+        [string]$DstDir
+    )
+    if (-not [System.IO.Directory]::Exists($DstDir)) {
+        [System.IO.Directory]::CreateDirectory($DstDir) | Out-Null
+    }
+    $null = & robocopy.exe $SrcDir $DstDir /MIR /NFL /NDL /NJH /NJS /NC /NS /NP
+    $rc = $LASTEXITCODE
+    if ($rc -ge 8) {
+        throw "robocopy failed ($rc) mirroring '$SrcDir' -> '$DstDir'."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 1. Safety Guards
+# ---------------------------------------------------------------------------
+Assert-SafeToken -Value $ModFolderName -ParamName 'ModFolderName'
+Assert-SafeToken -Value $CetModName -ParamName 'CetModName'
+Assert-SafeToken -Value $ArchivePrefix -ParamName 'ArchivePrefix'
+
+$NormalizedIncompat = New-Object System.Collections.ArrayList
+foreach ($rawIncompat in @($IncompatibleModNames)) {
+    if ([string]::IsNullOrWhiteSpace($rawIncompat)) { continue }
+    foreach ($tok in ($rawIncompat -split ',')) {
+        $trimmed = $tok.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+        Assert-SafeToken -Value $trimmed -ParamName 'IncompatibleModNames'
+        if (-not $trimmed.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$NormalizedIncompat.Add($trimmed)
+        }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($GameDir)) {
+    throw 'Missing required -GameDir parameter.'
+}
+$GameFull = Normalize-FullDir $GameDir
+if (-not [System.IO.Directory]::Exists($GameFull)) {
+    throw "GameDir does not exist: $GameFull"
+}
+
+function Get-DeploySaveDirNewestTicks {
+    param([string]$DirPath)
+    if ([string]::IsNullOrWhiteSpace($DirPath) -or -not [System.IO.Directory]::Exists($DirPath)) { return [long]0 }
+    $newest = [long]0
+    try {
+        foreach ($f in [System.IO.Directory]::GetFiles($DirPath, '*', [System.IO.SearchOption]::AllDirectories)) {
+            try {
+                $t = [System.IO.File]::GetLastWriteTimeUtc($f).Ticks
+                if ($t -gt $newest) { $newest = $t }
+            } catch {}
+        }
+    } catch {}
+    if ($newest -le 0) {
+        try { $newest = [System.IO.Directory]::GetLastWriteTimeUtc($DirPath).Ticks } catch {}
+    }
+    return $newest
+}
+
+function Invoke-DeployBrokerGuards {
+    $opName = if ($Uninstall) { 'uninstall' } else { 'deploy' }
+    $effBroker = $BrokerRoot
+    if ([string]::IsNullOrWhiteSpace($effBroker)) { $effBroker = [string]$env:CP_LOCK_BROKER_ROOT }
+    if ([string]::IsNullOrWhiteSpace($effBroker)) { $effBroker = Join-Path $env:LOCALAPPDATA 'cp_broker' }
+    $effBroker = Normalize-FullDir $effBroker
+    $pausePath = Join-Path $effBroker 'HUMAN_PAUSE'
+    if ([System.IO.File]::Exists($pausePath)) {
+        [Console]::Error.WriteLine("Refusing ${opName}: blocked by HUMAN_PAUSE ($pausePath).")
+        exit 20
+    }
+
+    $stateDir = Join-Path $effBroker 'state'
+    $mgPath   = Join-Path $stateDir 'managed_game.json'
+    $haPath   = Join-Path $stateDir 'human_activity.json'
+    $lmePath  = Join-Path $stateDir 'last_managed_exit.json'
+
+    $managedPid = 0
+    $managedTicks = [long]0
+    $hasManaged = $false
+    if ([System.IO.File]::Exists($mgPath)) {
+        try {
+            $mg = Get-Content -LiteralPath $mgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $managedPid = [int](Get-JsonProp $mg 'pid' 0)
+            $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
+            if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
+        } catch {}
+    }
+
+    $existingHa = $null
+    if ([System.IO.File]::Exists($haPath)) {
+        try { $existingHa = Get-Content -LiteralPath $haPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    }
+
+    $nowUtc = [DateTime]::UtcNow
+    $nowTicks = $nowUtc.Ticks
+    $cooldownTicks = [long]([Math]::Max(0, $CooldownSeconds)) * 10000000L
+    $graceTicks = 50000000L
+
+    $runningGame = @(Get-Process -Name $GameProcessName -ErrorAction SilentlyContinue)
+    if ($runningGame.Count -gt 0) {
+        $unmProc = $null
+        foreach ($p in $runningGame) {
+            $pTicks = [long]0
+            try { $pTicks = $p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+            if (-not ($hasManaged -and $p.Id -eq $managedPid -and $pTicks -eq $managedTicks)) {
+                $unmProc = @{ Id = [int]$p.Id; Ticks = $pTicks }
+                break
+            }
+        }
+        if ($null -ne $unmProc) {
+            $prevUntil = [long](Get-JsonProp $existingHa 'cooldown_until_utc_ticks' 0)
+            $actObj = [ordered]@{
+                schemaVersion                   = 1
+                last_seen_unmanaged_pid         = $unmProc.Id
+                last_seen_unmanaged_start_ticks = $unmProc.Ticks
+                last_seen_unmanaged_utc_ticks   = $nowTicks
+                last_seen_unmanaged_utc         = $nowUtc.ToString('o')
+                cooldown_until_utc_ticks        = [Math]::Max($prevUntil, $nowTicks + $cooldownTicks)
+                last_source                     = 'process'
+            }
+            try { Write-AtomicText -DstPath $haPath -Content ($actObj | ConvertTo-Json -Depth 4) } catch {}
+        }
+        [Console]::Error.WriteLine("Refusing ${opName}: process '$GameProcessName' is currently running (PID $($runningGame[0].Id)).")
+        exit 21
+    }
+
+    $recUntil = [long](Get-JsonProp $existingHa 'cooldown_until_utc_ticks' 0)
+    if ($recUntil -gt $nowTicks) {
+        $remSec = [Math]::Round(($recUntil - $nowTicks) / 10000000.0, 2)
+        [Console]::Error.WriteLine("Refusing ${opName}: post-exit human cooldown active (${remSec}s remaining).")
+        exit 21
+    }
+
+    if ($cooldownTicks -gt 0) {
+        $savesExplicit = -not [string]::IsNullOrWhiteSpace($SavedGamesDir)
+        $effSaves = $SavedGamesDir
+        if (-not $savesExplicit -and ($GameProcessName -ieq 'Cyberpunk2077') -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            $defSaves = Join-Path (Join-Path (Join-Path $env:USERPROFILE 'Saved Games') 'CD Projekt Red') 'Cyberpunk 2077'
+            if ([System.IO.Directory]::Exists($defSaves)) { $effSaves = $defSaves }
+        }
+
+        if (($savesExplicit -or ($GameProcessName -ieq 'Cyberpunk2077')) -and -not [string]::IsNullOrWhiteSpace($effSaves) -and [System.IO.Directory]::Exists($effSaves)) {
+            $managedSettleTicks = [long]0
+            if ([System.IO.File]::Exists($lmePath)) {
+                try {
+                    $lme = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $managedSettleTicks = [Math]::Max([long](Get-JsonProp $lme 'exit_utc_ticks' 0), [long](Get-JsonProp $lme 'saves_settled_utc_ticks' 0))
+                } catch {}
+            }
+
+            $newestSaveTicks = [long]0
+            try {
+                foreach ($sd in @(Get-ChildItem -LiteralPath $effSaves -Directory -ErrorAction SilentlyContinue)) {
+                    if ($sd.Name -match '^ManualSave-9\d\d$') { continue }
+                    $t = Get-DeploySaveDirNewestTicks $sd.FullName
+                    if ($t -gt $newestSaveTicks) { $newestSaveTicks = $t }
+                }
+                foreach ($gf in @(Get-ChildItem -LiteralPath $effSaves -Filter 'user.gls*' -File -ErrorAction SilentlyContinue)) {
+                    $t = $gf.LastWriteTimeUtc.Ticks
+                    if ($t -gt $newestSaveTicks) { $newestSaveTicks = $t }
+                }
+            } catch {}
+
+            if ($newestSaveTicks -gt 0 -and ($nowTicks - $newestSaveTicks) -lt $cooldownTicks -and $newestSaveTicks -le ($nowTicks + $graceTicks)) {
+                $attributable = ($managedSettleTicks -gt 0 -and $newestSaveTicks -le ($managedSettleTicks + $graceTicks))
+                if (-not $attributable) {
+                    $fbUntil = $newestSaveTicks + $cooldownTicks
+                    if ($fbUntil -gt $nowTicks) {
+                        $actObj = [ordered]@{
+                            schemaVersion                   = 1
+                            last_seen_unmanaged_pid         = [int](Get-JsonProp $existingHa 'last_seen_unmanaged_pid' 0)
+                            last_seen_unmanaged_start_ticks = [long](Get-JsonProp $existingHa 'last_seen_unmanaged_start_ticks' 0)
+                            last_seen_unmanaged_utc_ticks   = $newestSaveTicks
+                            last_seen_unmanaged_utc         = (New-Object DateTime($newestSaveTicks, [DateTimeKind]::Utc)).ToString('o')
+                            cooldown_until_utc_ticks        = $fbUntil
+                            last_source                     = 'saved_games_mtime'
+                        }
+                        try { Write-AtomicText -DstPath $haPath -Content ($actObj | ConvertTo-Json -Depth 4) } catch {}
+                        $remSec = [Math]::Round(($fbUntil - $nowTicks) / 10000000.0, 2)
+                        [Console]::Error.WriteLine("Refusing ${opName}: post-exit human cooldown active via saved_games_mtime (${remSec}s remaining).")
+                        exit 21
+                    }
+                }
+            }
+        }
+    }
+}
+
+Invoke-DeployBrokerGuards
+
+$DstScriptsParent = Join-Path (Join-Path $GameFull 'r6') 'scripts'
+$DstTweaksParent  = Join-Path (Join-Path $GameFull 'r6') 'tweaks'
+$DstArchiveDir    = Join-Path (Join-Path (Join-Path $GameFull 'archive') 'pc') 'mod'
+$DstCetParent     = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $GameFull 'bin') 'x64') 'plugins') 'cyber_engine_tweaks') 'mods'
+
+$DstScriptsDir = Join-Path $DstScriptsParent $ModFolderName
+$DstTweaksDir  = Join-Path $DstTweaksParent $ModFolderName
+$DstCetDir     = Join-Path $DstCetParent $CetModName
+
+Assert-StrictChildDir -ParentDir $DstScriptsParent -ChildDir $DstScriptsDir -Label 'r6/scripts'
+Assert-StrictChildDir -ParentDir $DstTweaksParent -ChildDir $DstTweaksDir -Label 'r6/tweaks'
+Assert-StrictChildDir -ParentDir $DstCetParent -ChildDir $DstCetDir -Label 'CET mods'
+
+$markerPath = Join-Path $GameFull (".cp_deployed_marker_{0}.json" -f $ModFolderName)
+$legacyMarkerPath = Join-Path $GameFull '.cp_deployed_marker.json'
+
+# ---------------------------------------------------------------------------
+# 1a. Optional -Uninstall Mode
+# ---------------------------------------------------------------------------
+if ($Uninstall) {
+    $removeTargets = New-Object System.Collections.ArrayList
+    if ([System.IO.Directory]::Exists($DstScriptsDir)) { [void]$removeTargets.Add(@{ Kind = 'Dir'; Path = $DstScriptsDir }) }
+    if ([System.IO.Directory]::Exists($DstTweaksDir))  { [void]$removeTargets.Add(@{ Kind = 'Dir'; Path = $DstTweaksDir }) }
+    if ([System.IO.Directory]::Exists($DstArchiveDir)) {
+        $uArch = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter ($ArchivePrefix + '*.archive') -File -ErrorAction SilentlyContinue)
+        $uXls  = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter ($ArchivePrefix + '*.xl') -File -ErrorAction SilentlyContinue)
+        foreach ($uf in ($uArch + $uXls)) {
+            if ($null -ne $uf) { [void]$removeTargets.Add(@{ Kind = 'File'; Path = $uf.FullName }) }
+        }
+    }
+    if ([System.IO.Directory]::Exists($DstCetDir)) {
+        foreach ($cfName in @('init.lua', 'scenarios.lua')) {
+            $cfFull = Join-Path $DstCetDir $cfName
+            if ([System.IO.File]::Exists($cfFull)) { [void]$removeTargets.Add(@{ Kind = 'File'; Path = $cfFull }) }
+        }
+    }
+    if ([System.IO.File]::Exists($markerPath)) {
+        [void]$removeTargets.Add(@{ Kind = 'File'; Path = $markerPath })
+    }
+    if ([System.IO.File]::Exists($legacyMarkerPath)) {
+        try {
+            $lm = Get-Content -LiteralPath $legacyMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $lmMod = [string](Get-JsonProp $lm 'mod_folder_name' '')
+            if ($lmMod.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$removeTargets.Add(@{ Kind = 'File'; Path = $legacyMarkerPath })
+            }
+        } catch {}
+    }
+
+    if ($DryRun) {
+        Write-Output "UNINSTALL_DRYRUN mod=$ModFolderName targets=$($removeTargets.Count)"
+        exit 0
+    }
+
+    $removedCount = 0
+    foreach ($t in $removeTargets) {
+        if ($t.Kind -eq 'Dir') {
+            if ([System.IO.Directory]::Exists($t.Path)) {
+                [System.IO.Directory]::Delete($t.Path, $true)
+                $removedCount++
+            }
+        } else {
+            if ([System.IO.File]::Exists($t.Path)) {
+                [System.IO.File]::Delete($t.Path)
+                $removedCount++
+            }
+        }
+    }
+    if ([System.IO.Directory]::Exists($DstCetDir)) {
+        $remainingCet = @(Get-ChildItem -LiteralPath $DstCetDir -Force -ErrorAction SilentlyContinue)
+        if ($remainingCet.Count -eq 0) {
+            [System.IO.Directory]::Delete($DstCetDir, $false)
+            $removedCount++
+        }
+    }
+    Write-Output "UNINSTALL_OK mod=$ModFolderName removed=$removedCount"
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+    throw 'Missing required -SourceDir parameter.'
+}
+$SourceFull = Normalize-FullDir $SourceDir
+if (-not [System.IO.Directory]::Exists($SourceFull)) {
+    throw "SourceDir does not exist: $SourceFull"
+}
+
+$SrcScriptsDir = Join-Path (Join-Path (Join-Path $SourceFull 'r6') 'scripts') $ModFolderName
+$SrcTweaksDir  = Join-Path (Join-Path (Join-Path $SourceFull 'r6') 'tweaks') $ModFolderName
+$SrcArchiveDir = Join-Path (Join-Path (Join-Path $SourceFull 'archive') 'pc') 'mod'
+$SrcCetDir     = Join-Path (Join-Path $SourceFull 'tools') 'cet_dev_harness'
+
+# ---------------------------------------------------------------------------
+# 1b. Incompatible-Mod Guard (-IncompatibleModNames / -RemoveIncompatibleMods)
+# ---------------------------------------------------------------------------
+foreach ($incompatMod in $NormalizedIncompat) {
+    $incompatDirs = New-Object System.Collections.ArrayList
+    $incompatFiles = New-Object System.Collections.ArrayList
+    $incompatCetFiles = New-Object System.Collections.ArrayList
+    $incompatMarker = Join-Path $GameFull (".cp_deployed_marker_{0}.json" -f $incompatMod)
+    $hasIncompatMarker = [System.IO.File]::Exists($incompatMarker)
+
+    $candDirs = @(
+        @{ Parent = $DstScriptsParent; Path = (Join-Path $DstScriptsParent $incompatMod); Label = "incompatible r6/scripts/$incompatMod" },
+        @{ Parent = $DstTweaksParent;  Path = (Join-Path $DstTweaksParent $incompatMod);  Label = "incompatible r6/tweaks/$incompatMod" }
+    )
+    foreach ($cd in $candDirs) {
+        if ([System.IO.Directory]::Exists($cd.Path)) {
+            [void]$incompatDirs.Add($cd)
+        }
+    }
+
+    $incompatCetDir = Join-Path $DstCetParent ($incompatMod + 'Dev')
+    if ([System.IO.Directory]::Exists($incompatCetDir)) {
+        foreach ($cetScript in @('init.lua', 'scenarios.lua')) {
+            $cfp = Join-Path $incompatCetDir $cetScript
+            if ([System.IO.File]::Exists($cfp)) {
+                [void]$incompatCetFiles.Add($cfp)
+            }
+        }
+    }
+
+    if ([System.IO.Directory]::Exists($DstArchiveDir)) {
+        foreach ($pat in @(($incompatMod + '*.archive'), ($incompatMod + '*.xl'))) {
+            $hits = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter $pat -File -ErrorAction SilentlyContinue | Sort-Object Name)
+            foreach ($hf in $hits) {
+                [void]$incompatFiles.Add($hf)
+            }
+        }
+    }
+
+    if ($incompatDirs.Count -gt 0 -or $incompatFiles.Count -gt 0 -or $incompatCetFiles.Count -gt 0 -or $hasIncompatMarker) {
+        $detectedPaths = New-Object System.Collections.ArrayList
+        foreach ($d in $incompatDirs) { [void]$detectedPaths.Add($d.Path) }
+        foreach ($cf in $incompatCetFiles) { [void]$detectedPaths.Add($cf) }
+        foreach ($f in $incompatFiles) { [void]$detectedPaths.Add($f.FullName) }
+        if ($hasIncompatMarker) { [void]$detectedPaths.Add($incompatMarker) }
+        [Console]::Error.WriteLine(("INCOMPATIBLE_MOD_WARNING: Detected {0} artifacts in '{1}' ({2} item(s)): {3}. Pass -RemoveIncompatibleMods to remove them." -f $incompatMod, $GameFull, $detectedPaths.Count, ($detectedPaths -join '; ')))
+
+        if ($RemoveIncompatibleMods -and -not $DryRun) {
+            $dstArchiveNorm = Normalize-FullDir $DstArchiveDir
+            $removedCount = 0
+            foreach ($d in $incompatDirs) {
+                Assert-StrictChildDir -ParentDir $d.Parent -ChildDir $d.Path -Label $d.Label
+                Remove-Item -LiteralPath $d.Path -Recurse -Force
+                $removedCount++
+            }
+            if ($incompatCetFiles.Count -gt 0) {
+                Assert-StrictChildDir -ParentDir $DstCetParent -ChildDir $incompatCetDir -Label ("incompatible CET mods/${incompatMod}Dev")
+                foreach ($cf in $incompatCetFiles) {
+                    [System.IO.File]::Delete($cf)
+                    $removedCount++
+                }
+            }
+            $incompatRegex = '^' + [regex]::Escape($incompatMod) + '.*\.(archive|xl)$'
+            foreach ($f in $incompatFiles) {
+                $fParent = Normalize-FullDir ([System.IO.Path]::GetDirectoryName($f.FullName))
+                if (-not $fParent.Equals($dstArchiveNorm, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Path safety violation for incompatible archive: '$($f.FullName)' is not a direct child of '$dstArchiveNorm'."
+                }
+                if ($f.Name -notmatch $incompatRegex) {
+                    throw "Filename safety violation for incompatible archive: '$($f.Name)'."
+                }
+                [System.IO.File]::Delete($f.FullName)
+                $removedCount++
+            }
+            if ($hasIncompatMarker) {
+                $mParent = Normalize-FullDir ([System.IO.Path]::GetDirectoryName($incompatMarker))
+                if (-not $mParent.Equals($GameFull, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Path safety violation for incompatible marker: '$incompatMarker'."
+                }
+                [System.IO.File]::Delete($incompatMarker)
+                $removedCount++
+            }
+            [Console]::Error.WriteLine(("INCOMPATIBLE_MOD_REMOVED: Removed {0} {1} artifact(s) from '{2}'." -f $removedCount, $incompatMod, $GameFull))
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 2. Collect Source Payload, Expected Destinations & Deterministic Content SHA-256
+# ---------------------------------------------------------------------------
+$manifestLines = New-Object System.Collections.ArrayList
+$expectedDstDirs = New-Object System.Collections.ArrayList
+$expectedDstFiles = New-Object System.Collections.ArrayList
+$expectedMirrorCounts = @{}
+$allowNameSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+foreach ($pair in @(
+    @{ Root = $SrcScriptsDir; DstRoot = $DstScriptsDir; Tag = "scripts/$ModFolderName" },
+    @{ Root = $SrcTweaksDir;  DstRoot = $DstTweaksDir;  Tag = "tweaks/$ModFolderName" }
+)) {
+    if ([System.IO.Directory]::Exists($pair.Root)) {
+        [void]$expectedDstDirs.Add($pair.DstRoot)
+        $rootPrefix = (Normalize-FullDir $pair.Root) + '\'
+        $files = @(Get-ChildItem -LiteralPath $pair.Root -Recurse -File | Sort-Object FullName)
+        $expectedMirrorCounts[$pair.DstRoot] = $files.Count
+        foreach ($f in $files) {
+            $relWin = $f.FullName.Substring($rootPrefix.Length)
+            $rel = $relWin.Replace('\', '/')
+            $h = Get-FileSha256Hex $f.FullName
+            [void]$manifestLines.Add(("{0}/{1}:{2}" -f $pair.Tag, $rel, $h))
+            [void]$expectedDstFiles.Add(@{ Dst = (Join-Path $pair.DstRoot $relWin); Sha256 = $h; Length = [long]$f.Length })
+        }
+    }
+}
+
+$allowlistedArchives = New-Object System.Collections.ArrayList
+$voicePackArchives = New-Object System.Collections.ArrayList
+if ([System.IO.Directory]::Exists($SrcArchiveDir)) {
+    $archCandidates = @(Get-ChildItem -LiteralPath $SrcArchiveDir -File | Sort-Object Name)
+    foreach ($af in $archCandidates) {
+        $isMatchingArchive = ($af.Name -like ($ArchivePrefix + '*.archive'))
+        $isMatchingXl      = ($af.Name -like ($ArchivePrefix + '*.xl'))
+        if ($isMatchingArchive -or $isMatchingXl) {
+            if ($af.Name -like ($ArchivePrefix + '_Voices_*.archive')) {
+                [void]$voicePackArchives.Add($af.Name)
+            }
+            [void]$allowlistedArchives.Add($af)
+            [void]$allowNameSet.Add($af.Name)
+            $h = Get-FileSha256Hex $af.FullName
+            [void]$manifestLines.Add(("archive/{0}:{1}" -f $af.Name.ToLowerInvariant(), $h))
+            [void]$expectedDstFiles.Add(@{ Dst = (Join-Path $DstArchiveDir $af.Name); Sha256 = $h; Length = [long]$af.Length })
+        }
+    }
+}
+if ($allowlistedArchives.Count -gt 0) {
+    [void]$expectedDstDirs.Add($DstArchiveDir)
+}
+if ($voicePackArchives.Count -gt 1) {
+    throw "Refusing deploy: multiple competing voice packs found in '$SrcArchiveDir': $($voicePackArchives -join ', '). Keep only one ${ArchivePrefix}_Voices_*.archive in archive/pc/mod/."
+}
+
+$cetFilesToCopy = New-Object System.Collections.ArrayList
+if ([System.IO.Directory]::Exists($SrcCetDir)) {
+    foreach ($cfName in @('init.lua', 'scenarios.lua')) {
+        $cfPath = Join-Path $SrcCetDir $cfName
+        if ([System.IO.File]::Exists($cfPath)) {
+            [void]$cetFilesToCopy.Add($cfPath)
+            $h = Get-FileSha256Hex $cfPath
+            $cfLen = (New-Object System.IO.FileInfo($cfPath)).Length
+            [void]$manifestLines.Add(("cet/{0}:{1}" -f $cfName, $h))
+            [void]$expectedDstFiles.Add(@{ Dst = (Join-Path $DstCetDir $cfName); Sha256 = $h; Length = [long]$cfLen })
+        }
+    }
+}
+if ($cetFilesToCopy.Count -gt 0) {
+    [void]$expectedDstDirs.Add($DstCetDir)
+}
+
+$manifestArray = @($manifestLines)
+[Array]::Sort($manifestArray, [StringComparer]::Ordinal)
+$contentHash = Get-StringSha256Hex ($manifestArray -join "`n")
+
+$allDestinationsValid = $true
+foreach ($ed in $expectedDstDirs) {
+    if (-not [System.IO.Directory]::Exists($ed)) {
+        $allDestinationsValid = $false
+        break
+    }
+}
+if ($allDestinationsValid) {
+    foreach ($mk in $expectedMirrorCounts.Keys) {
+        $dstMirrorFiles = @(Get-ChildItem -LiteralPath $mk -Recurse -File -ErrorAction SilentlyContinue)
+        if ($dstMirrorFiles.Count -ne $expectedMirrorCounts[$mk]) {
+            $allDestinationsValid = $false
+            break
+        }
+    }
+}
+if ($allDestinationsValid -and [System.IO.Directory]::Exists($DstArchiveDir)) {
+    foreach ($stalePat in @(($ArchivePrefix + '*.archive'), ($ArchivePrefix + '*.xl'))) {
+        foreach ($ef in @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter $stalePat -File -ErrorAction SilentlyContinue)) {
+            if (-not $allowNameSet.Contains($ef.Name)) {
+                $allDestinationsValid = $false
+                break
+            }
+        }
+        if (-not $allDestinationsValid) { break }
+    }
+}
+if ($allDestinationsValid) {
+    foreach ($efEntry in $expectedDstFiles) {
+        if (-not [System.IO.File]::Exists($efEntry.Dst)) {
+            $allDestinationsValid = $false
+            break
+        }
+        $dstInfo = New-Object System.IO.FileInfo($efEntry.Dst)
+        if ($dstInfo.Length -ne $efEntry.Length) {
+            $allDestinationsValid = $false
+            break
+        }
+        if (-not (Get-FileSha256Hex $efEntry.Dst).Equals($efEntry.Sha256, [StringComparison]::OrdinalIgnoreCase)) {
+            $allDestinationsValid = $false
+            break
+        }
+    }
+}
+
+if (-not $Force -and $allDestinationsValid -and [System.IO.File]::Exists($markerPath)) {
+    try {
+        $existingMarker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prevHash = [string](Get-JsonProp $existingMarker 'content_sha256' '')
+        $prevMod  = [string](Get-JsonProp $existingMarker 'mod_folder_name' '')
+        $prevArch = [string](Get-JsonProp $existingMarker 'archive_prefix' '')
+        $prevCet  = [string](Get-JsonProp $existingMarker 'cet_mod_name' '')
+        if ($prevHash.Equals($contentHash, [StringComparison]::OrdinalIgnoreCase) -and
+            $prevMod.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase) -and
+            $prevArch.Equals($ArchivePrefix, [StringComparison]::OrdinalIgnoreCase) -and
+            $prevCet.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Output "DEPLOY_SKIPPED content_sha256=$contentHash copies=0"
+            exit 0
+        }
+    } catch {}
+}
+
+if ($DryRun) {
+    Write-Output "DEPLOY_DRYRUN content_sha256=$contentHash archives=$($allowlistedArchives.Count) cet_files=$($cetFilesToCopy.Count)"
+    exit 0
+}
+
+# Invalidate existing marker BEFORE mutating <GameDir> so an interrupted deploy never leaves a stale valid marker
+if ([System.IO.File]::Exists($markerPath)) {
+    [System.IO.File]::Delete($markerPath)
+}
+
+# ---------------------------------------------------------------------------
+# 3. Mirror Scripts & Tweaks
+# ---------------------------------------------------------------------------
+$copiedCount = 0
+if ([System.IO.Directory]::Exists($SrcScriptsDir)) {
+    Invoke-RobocopyMirror -SrcDir $SrcScriptsDir -DstDir $DstScriptsDir
+    $copiedCount++
+}
+if ([System.IO.Directory]::Exists($SrcTweaksDir)) {
+    Invoke-RobocopyMirror -SrcDir $SrcTweaksDir -DstDir $DstTweaksDir
+    $copiedCount++
+}
+
+# ---------------------------------------------------------------------------
+# 4. Sync Allowlisted Archives & .xl (SHA-256 skip + stale cleanup)
+# ---------------------------------------------------------------------------
+if (-not [System.IO.Directory]::Exists($DstArchiveDir)) {
+    [System.IO.Directory]::CreateDirectory($DstArchiveDir) | Out-Null
+}
+
+$allowSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($af in $allowlistedArchives) {
+    [void]$allowSet.Add($af.Name)
+    $dstFile = Join-Path $DstArchiveDir $af.Name
+    $needsCopy = $true
+    if ([System.IO.File]::Exists($dstFile)) {
+        $srcH = Get-FileSha256Hex $af.FullName
+        $dstH = Get-FileSha256Hex $dstFile
+        if ($srcH.Equals($dstH, [StringComparison]::OrdinalIgnoreCase)) {
+            $needsCopy = $false
+        }
+    }
+    if ($needsCopy) {
+        Write-AtomicFileCopy -SrcPath $af.FullName -DstPath $dstFile
+        $copiedCount++
+    }
+}
+
+# Remove stale <ArchivePrefix>*.archive and <ArchivePrefix>*.xl not in allowlist (other mods untouched)
+foreach ($stalePattern in @(($ArchivePrefix + '*.archive'), ($ArchivePrefix + '*.xl'))) {
+    $existingModFiles = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter $stalePattern -File -ErrorAction SilentlyContinue)
+    foreach ($ef in $existingModFiles) {
+        if (-not $allowSet.Contains($ef.Name)) {
+            [System.IO.File]::Delete($ef.FullName)
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 5. Copy ONLY init.lua & scenarios.lua into CET Mod Dir (preserve state)
+# ---------------------------------------------------------------------------
+if ($cetFilesToCopy.Count -gt 0) {
+    if (-not [System.IO.Directory]::Exists($DstCetDir)) {
+        [System.IO.Directory]::CreateDirectory($DstCetDir) | Out-Null
+    }
+    foreach ($cfPath in $cetFilesToCopy) {
+        $cfName = [System.IO.Path]::GetFileName($cfPath)
+        $dstCetFile = Join-Path $DstCetDir $cfName
+        $needsCopy = $true
+        if ([System.IO.File]::Exists($dstCetFile)) {
+            if ((Get-FileSha256Hex $cfPath).Equals((Get-FileSha256Hex $dstCetFile), [StringComparison]::OrdinalIgnoreCase)) {
+                $needsCopy = $false
+            }
+        }
+        if ($needsCopy) {
+            Write-AtomicFileCopy -SrcPath $cfPath -DstPath $dstCetFile
+            $copiedCount++
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 6. Write Atomic Per-Mod Marker
+# ---------------------------------------------------------------------------
+$markerObj = [ordered]@{
+    source_path     = $SourceFull
+    mod_folder_name = $ModFolderName
+    archive_prefix  = $ArchivePrefix
+    cet_mod_name    = $CetModName
+    content_sha256  = $contentHash
+    deployed_utc    = [DateTime]::UtcNow.ToString('o')
+}
+Write-AtomicText -DstPath $markerPath -Content ($markerObj | ConvertTo-Json -Depth 4)
+Write-Output "DEPLOY_OK content_sha256=$contentHash copies=$copiedCount"
+exit 0

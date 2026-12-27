@@ -10,6 +10,12 @@ Single source of truth for portable Antigravity customizations (`skills/`, `agen
 | `rules/AGENTS.md` | Global task routing rules for domain skills and `/pi` Swarm pipeline. |
 | `agents/*.md` | Swarm stage agent role specs (`ingest`, `plan`, `red-team`, `author`, `verify`). |
 | `skills/` | Managed Antigravity skills (`audio-engineering`, `cp2077-blender-car`, `cp2077-blender-char`, `git-identity-scrub`, `macos-disk-sweep`, `pi`). |
+| `docs/TIMESHARE_ARCHITECTURE.md` | OS-kernel multi-agent host timeshare & resource-broker specification (`%LOCALAPPDATA%\cp_broker`). |
+| `docs/REDENGINE_251_QUIRKS.md` | Reusable Cyberpunk 2077 Patch 2.51 REDscript, UI/HUD, thread-safety, ArchiveXL, WolvenKit, rigging, audio, vehicle, and CET engineering reference. |
+| `tools/cp_lock.ps1` | Canonical OS-kernel (`FileShare.None` + Win32 Job Object) FIFO lock broker, Option 1 autodetect + 30s cooldown, pre-acquire reconciler, and lease runner. |
+| `tools/deploy_to_gamedir.ps1` | Canonical unified content-hashed mod deployment helper (`-Uninstall`, `-IncompatibleModNames`, `-RemoveIncompatibleMods`, Option 1 guards, per-mod markers). |
+| `tools/init_vanilla_cache.ps1` | Populates and verifies the immutable `%LOCALAPPDATA%\cp_broker\vanilla_251_cache` for offline REDscript compilation. |
+| `tools/test_cp_lock.ps1` | Self-contained, sandboxed offline test suite for `cp_lock.ps1`, `deploy_to_gamedir.ps1`, `init_vanilla_cache.ps1`, and sibling repo shims. |
 | `tools/install_config_links.ps1` | Installs, verifies, and rolls back per-item NTFS Directory Junctions from `%USERPROFILE%\.gemini\config` into `cp-devkit` (keeping `config\skills` a real directory and leaving `config\plugins` untouched). |
 
 ## Linking Antigravity Config (`tools/install_config_links.ps1`)

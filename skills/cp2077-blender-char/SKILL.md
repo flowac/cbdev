@@ -27,7 +27,7 @@ Pass the game directory via CLI parameter/env var (`GAME_DIR`) rather than hardc
 
 1. **Safe Scene Reset (Never Reset Factory Settings):**
    Never call `bpy.ops.wm.read_factory_settings()` — it disables the MCP server and CP2077 addon. Remove objects, non-root collections, and orphan datablocks (`meshes`, `armatures`, `materials`, `cameras`, `lights`, `curves`, `images`) manually.
-   - **Host Timeshare (`tools/cp_lock.ps1`):** Acquire `cp_lock.ps1 hold -LockProfile blender_mcp_session -Worktree "." -AcquireTimeoutSeconds 600 -MaxRunSeconds 900` for interactive Blender MCP sessions (respects `HUMAN_PAUSE` exit `20` and Option 1 direct-launch unmanaged `Cyberpunk2077.exe` + 30s post-exit human cooldown exit `21`); use `-LockProfile blender_headless_cpu` for batch `--background` runs and `-LockProfile wkit_export_import` for WolvenKit CLI jobs (both run unimpeded during human play). Never nest `cp_lock.ps1 run` inside an active `hold` lease.
+   - **Host Timeshare (`../cp-devkit/tools/cp_lock.ps1`):** Acquire `..\cp-devkit\tools\cp_lock.ps1 hold -LockProfile blender_mcp_session -Worktree "." -AcquireTimeoutSeconds 600 -MaxRunSeconds 900` for interactive Blender MCP sessions (respects `HUMAN_PAUSE` exit `20` and Option 1 direct-launch unmanaged `Cyberpunk2077.exe` + 30s post-exit human cooldown exit `21`); use `-LockProfile blender_headless_cpu` for batch `--background` runs and `-LockProfile wkit_export_import` for WolvenKit CLI jobs (both run unimpeded during human play). Never nest `cp_lock.ps1 run` inside an active `hold` lease.
 2. **Coordinate System:**
    - `+Y` = Front, `-Y` = Back, `+Z` = Up.
    - `+X` = Character's **Right** (viewer's left in Front render).
