@@ -18,6 +18,10 @@ Single source of truth for portable Antigravity customizations (`skills/`, `agen
 | `tools/test_cp_lock.ps1` | Self-contained, sandboxed offline test suite for `cp_lock.ps1`, `deploy_to_gamedir.ps1`, `init_vanilla_cache.ps1`, and sibling repo shims. |
 | `tools/CpGitlCommon.psm1` | Shared PS 5.1 GITL helper module (`CpGitlNativeV1` Win32 focus/Space/capture, broker paths, atomic JSON, managed-game records, hang check, fail-closed `HUMAN_SAVE_GUARD` save-journal recovery, backup pruning). |
 | `tools/install_config_links.ps1` | Installs, verifies, and rolls back per-item NTFS Directory Junctions from `%USERPROFILE%\.gemini\config` into `cp-devkit` (keeping `config\skills` a real directory and leaving `config\plugins` untouched). |
+| `mods/IntroSkip/` | Standalone zero-dep Patch 2.51 intro, engagement, loading-prompt, and startup-only popup skip mod (`CpDevkitIntroSkip.reds` + `CpDevkit_IntroSkip.archive`). |
+| `tools/build_intro_skip.ps1` | Builds `mods/IntroSkip/archive/pc/mod/CpDevkit_IntroSkip.archive` (29 strictly one-shot boot video overrides from a deterministic 364 B 1-frame `KB2j` sliced from vanilla `dummy_720x405.bk2`) with round-trip SHA-256 verification. |
+| `tools/install_intro_skip.ps1` | Thin typed wrapper around `tools/deploy_to_gamedir.ps1` to install or `-Uninstall` `CpDevkitIntroSkip` safely with Option 1 human-activity guards. |
+| `tools/verify_intro_skip_live.ps1` | Live cold-boot (`--launcher-skip` only, zero Space presses) and save-load GITL verification helper for `CpDevkitIntroSkip`. |
 
 ## Linking Antigravity Config (`tools/install_config_links.ps1`)
 
