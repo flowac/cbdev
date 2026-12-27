@@ -605,6 +605,18 @@ function Send-CpSpacePulse {
     return [CpGitlNativeV1]::SendSpacePulse($Hwnd, $TryActivate)
 }
 
+function Send-CpKeyPulse {
+    param(
+        [IntPtr]$Hwnd,
+        [uint16]$Vk,
+        [uint16]$Scan,
+        [bool]$IsExtended = $false,
+        [bool]$TryActivate = $true
+    )
+    if ($Hwnd -eq [IntPtr]::Zero) { return $false }
+    return [CpGitlNativeV1]::SendKeyPulse($Hwnd, $Vk, $Scan, $IsExtended, $TryActivate)
+}
+
 function Capture-CpGameWindowPng {
     param(
         [IntPtr]$Hwnd,
@@ -913,6 +925,7 @@ Export-ModuleMember -Function @(
     'Test-CpProcessHangState',
     'Invoke-CpForceForegroundWindow',
     'Send-CpSpacePulse',
+    'Send-CpKeyPulse',
     'Capture-CpGameWindowPng',
     'Invoke-CpPruneSaveBackups',
     'Invoke-CpSaveJournalRecovery'
