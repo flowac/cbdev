@@ -1,0 +1,258 @@
+[CmdletBinding()]
+param(
+    [switch]$Install,
+    [switch]$VerifyOnly,
+    [switch]$Rollback,
+    [string]$ConfigDir = (Join-Path $env:USERPROFILE '.gemini\config'),
+    [string]$BackupDir = (Join-Path $env:LOCALAPPDATA 'cp_broker\config_backup_pre_junction'),
+    [string]$DevkitRoot = ''
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($DevkitRoot)) {
+    $DevkitRoot = Split-Path -Parent $PSScriptRoot
+}
+
+$modeCount = @($Install.IsPresent, $VerifyOnly.IsPresent, $Rollback.IsPresent | Where-Object { $_ }).Count
+if ($modeCount -ne 1) {
+    Write-Error 'Specify exactly one mode: -Install, -VerifyOnly, or -Rollback.'
+    exit 2
+}
+
+$DevkitRoot = [IO.Path]::GetFullPath($DevkitRoot).TrimEnd('\')
+$ConfigDir = [IO.Path]::GetFullPath($ConfigDir).TrimEnd('\')
+$BackupDir = [IO.Path]::GetFullPath($BackupDir).TrimEnd('\')
+
+$ManagedRelPaths = @(
+    'rules',
+    'agents',
+    'skills\audio-engineering',
+    'skills\cp2077-blender-car',
+    'skills\cp2077-blender-char',
+    'skills\git-identity-scrub',
+    'skills\macos-disk-sweep',
+    'skills\pi'
+)
+
+function Test-IsReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $false
+    }
+    $attrs = [IO.File]::GetAttributes($Path)
+    return (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Remove-JunctionOnly {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-IsReparsePoint -Path $Path)) {
+        throw "Refusing to rmdir non-reparse path: $Path"
+    }
+    & cmd.exe /c "rmdir `"$Path`"" | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $Path)) {
+        throw "Failed to remove junction: $Path (exit=$LASTEXITCODE)"
+    }
+}
+
+function New-DirJunction {
+    param(
+        [Parameter(Mandatory = $true)][string]$LinkPath,
+        [Parameter(Mandatory = $true)][string]$TargetPath
+    )
+    $parent = Split-Path -Parent $LinkPath
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    & cmd.exe /c "mklink /J `"$LinkPath`" `"$TargetPath`"" | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-IsReparsePoint -Path $LinkPath)) {
+        throw "Failed to create junction: $LinkPath -> $TargetPath (exit=$LASTEXITCODE)"
+    }
+}
+
+function Get-NormalizedJunctionTarget {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    $t = $item.Target
+    if ($t -is [Array]) {
+        $t = $t[0]
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$t)) {
+        return ''
+    }
+    return [IO.Path]::GetFullPath([string]$t).TrimEnd('\')
+}
+
+function Invoke-Verify {
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    $skillsDir = Join-Path $ConfigDir 'skills'
+    if (-not (Test-Path -LiteralPath $skillsDir)) {
+        $errors.Add("Missing skills directory: $skillsDir")
+    } elseif (Test-IsReparsePoint -Path $skillsDir) {
+        $errors.Add("skills directory must be a real directory, not a junction: $skillsDir")
+    }
+
+    $pluginsDir = Join-Path $ConfigDir 'plugins'
+    if (-not (Test-Path -LiteralPath $pluginsDir)) {
+        $errors.Add("Missing plugins directory (expected untouched): $pluginsDir")
+    }
+
+    foreach ($rel in $ManagedRelPaths) {
+        $linkPath = Join-Path $ConfigDir $rel
+        $expectedTarget = [IO.Path]::GetFullPath((Join-Path $DevkitRoot $rel)).TrimEnd('\')
+
+        if (-not (Test-Path -LiteralPath $linkPath)) {
+            $errors.Add("Missing junction: $linkPath")
+            continue
+        }
+        if (-not (Test-IsReparsePoint -Path $linkPath)) {
+            $errors.Add("Path is not a junction (ReparsePoint): $linkPath")
+            continue
+        }
+        $actualTarget = Get-NormalizedJunctionTarget -Path $linkPath
+        if ($actualTarget -ine $expectedTarget) {
+            $errors.Add("Junction target mismatch for $rel`: actual='$actualTarget' expected='$expectedTarget'")
+        }
+    }
+
+    $canonicalFiles = @(
+        Get-ChildItem -LiteralPath (Join-Path $DevkitRoot 'rules'), (Join-Path $DevkitRoot 'agents'), (Join-Path $DevkitRoot 'skills') -Recurse -File
+    )
+    if ($canonicalFiles.Count -lt 18) {
+        $errors.Add("Expected at least 18 managed files in devkit, found $($canonicalFiles.Count)")
+    }
+
+    $checkedCount = 0
+    foreach ($cf in $canonicalFiles) {
+        $relFile = $cf.FullName.Substring($DevkitRoot.Length + 1)
+        $cfgFile = Join-Path $ConfigDir $relFile
+        if (-not (Test-Path -LiteralPath $cfgFile)) {
+            $errors.Add("Managed file unreadable via config link: $cfgFile")
+            continue
+        }
+        $null = [IO.File]::ReadAllBytes($cfgFile)
+        $h1 = (Get-FileHash -LiteralPath $cf.FullName -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash -LiteralPath $cfgFile -Algorithm SHA256).Hash
+        if ($h1 -ne $h2) {
+            $errors.Add("Hash mismatch for $relFile`: devkit=$h1 config=$h2")
+            continue
+        }
+        $checkedCount++
+    }
+
+    # H6: Verify standalone 2076-chars SKILL.md parity if sibling repo exists
+    $siblingCharsSkill = Join-Path (Split-Path -Parent $DevkitRoot) '2076-chars\skills\cp2077-blender-char\SKILL.md'
+    $devkitCharsSkill = Join-Path $DevkitRoot 'skills\cp2077-blender-char\SKILL.md'
+    if (Test-Path -LiteralPath $siblingCharsSkill) {
+        $hc1 = (Get-FileHash -LiteralPath $devkitCharsSkill -Algorithm SHA256).Hash
+        $hc2 = (Get-FileHash -LiteralPath $siblingCharsSkill -Algorithm SHA256).Hash
+        if ($hc1 -ne $hc2) {
+            $errors.Add("2076-chars SKILL.md hash mismatch: devkit=$hc1 2076-chars=$hc2")
+        }
+    }
+
+    if ($errors.Count -gt 0) {
+        foreach ($e in $errors) {
+            Write-Host "[FAIL] $e"
+        }
+        return $false
+    }
+
+    Write-Host "[PASS] Verified $($ManagedRelPaths.Count) junctions, real config\skills dir, untouched config\plugins dir, $checkedCount managed files, and 2076-chars SKILL.md parity."
+    return $true
+}
+
+if ($VerifyOnly) {
+    $ok = Invoke-Verify
+    if (-not $ok) { exit 1 }
+    exit 0
+}
+
+if ($Install) {
+    foreach ($rel in $ManagedRelPaths) {
+        $src = Join-Path $DevkitRoot $rel
+        if (-not (Test-Path -LiteralPath $src)) {
+            throw "Missing devkit source directory: $src"
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $ConfigDir)) {
+        New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+    }
+
+    $skillsDir = Join-Path $ConfigDir 'skills'
+    if (Test-IsReparsePoint -Path $skillsDir) {
+        throw "Refusing to install: $skillsDir is already a ReparsePoint (must be a real directory)."
+    }
+    if (-not (Test-Path -LiteralPath $skillsDir)) {
+        New-Item -ItemType Directory -Path $skillsDir -Force | Out-Null
+    }
+
+    foreach ($rel in $ManagedRelPaths) {
+        $linkPath = Join-Path $ConfigDir $rel
+        $targetPath = [IO.Path]::GetFullPath((Join-Path $DevkitRoot $rel)).TrimEnd('\')
+        $bakPath = Join-Path $BackupDir $rel
+
+        if (Test-IsReparsePoint -Path $linkPath) {
+            Remove-JunctionOnly -Path $linkPath
+        } elseif (Test-Path -LiteralPath $linkPath) {
+            if (-not (Test-Path -LiteralPath $bakPath)) {
+                $bakParent = Split-Path -Parent $bakPath
+                if (-not (Test-Path -LiteralPath $bakParent)) {
+                    New-Item -ItemType Directory -Path $bakParent -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $linkPath -Destination $bakPath -Recurse -Force
+                Write-Host "[BACKUP] $rel -> $bakPath"
+            }
+            Remove-Item -LiteralPath $linkPath -Recurse -Force
+        }
+
+        New-DirJunction -LinkPath $linkPath -TargetPath $targetPath
+        Write-Host "[LINK] $rel -> $targetPath"
+    }
+
+    $ok = Invoke-Verify
+    if (-not $ok) { exit 1 }
+    exit 0
+}
+
+if ($Rollback) {
+    if (-not (Test-Path -LiteralPath $BackupDir)) {
+        throw "Backup directory not found: $BackupDir"
+    }
+
+    foreach ($rel in $ManagedRelPaths) {
+        $linkPath = Join-Path $ConfigDir $rel
+        $bakPath = Join-Path $BackupDir $rel
+
+        if (Test-IsReparsePoint -Path $linkPath) {
+            Remove-JunctionOnly -Path $linkPath
+            Write-Host "[UNLINK] Removed junction $linkPath"
+        } elseif (Test-Path -LiteralPath $linkPath) {
+            Write-Host "[SKIP] $linkPath is already a real directory"
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $bakPath)) {
+            throw "Missing backup source for $rel`: $bakPath"
+        }
+        $parent = Split-Path -Parent $linkPath
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $bakPath -Destination $linkPath -Recurse -Force
+        Write-Host "[RESTORE] $bakPath -> $linkPath"
+    }
+
+    foreach ($rel in $ManagedRelPaths) {
+        $linkPath = Join-Path $ConfigDir $rel
+        if (-not (Test-Path -LiteralPath $linkPath) -or (Test-IsReparsePoint -Path $linkPath)) {
+            throw "Rollback verification failed for $linkPath"
+        }
+    }
+
+    Write-Host "[PASS] Rollback complete: all $($ManagedRelPaths.Count) config folders restored as real directories."
+    exit 0
+}
