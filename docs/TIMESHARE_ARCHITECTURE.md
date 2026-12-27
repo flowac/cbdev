@@ -2,7 +2,7 @@
 
 Portable v2 specification for safely running multiple AI coding agents and human sessions on a single Windows workstation hosting **Cyberpunk 2077 (Patch 2.51)**, **Blender MCP**, **WolvenKit**, and local GPU/TTS workloads across all sibling repositories (`cp-devkit`, `cb2076`, `cb2078`, `cb2079`, `2076-chars`, `2076-voices`, and future projects).
 
-Canonical tooling (`tools/cp_lock.ps1`, `tools/deploy_to_gamedir.ps1`, `tools/init_vanilla_cache.ps1`, `tools/test_cp_lock.ps1`) lives in `cp-devkit\tools\`. Mod repos (`cb2076`, `cb2078`, `cb2079`) ship thin, typed, zero-`Push-Location` forwarding shims in `tools\` resolving `..\..\cp-devkit\tools\` so callers can invoke `.\tools\cp_lock.ps1`, `.\tools\deploy_to_gamedir.ps1`, or `.\tools\init_vanilla_cache.ps1` locally with identical `workspace:<hash>` identity and repo-specific defaults.
+Canonical tooling (`tools/cp_lock.ps1`, `tools/deploy_to_gamedir.ps1`, `tools/init_vanilla_cache.ps1`, `tools/test_cp_lock.ps1`, `tools/CpGitlCommon.psm1`) lives in `cp-devkit\tools\`. Mod repos (`cb2076`, `cb2078`, `cb2079`) ship thin, typed, zero-`Push-Location` forwarding shims in `tools\` resolving `..\..\cp-devkit\tools\` so callers can invoke `.\tools\cp_lock.ps1`, `.\tools\deploy_to_gamedir.ps1`, or `.\tools\init_vanilla_cache.ps1` locally with identical `workspace:<hash>` identity and repo-specific defaults, while GITL runners import `..\..\cp-devkit\tools\CpGitlCommon.psm1` for shared Win32 focus/Space/capture, broker state, and fail-closed `HUMAN_SAVE_GUARD` save-journal recovery primitives.
 
 ---
 

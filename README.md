@@ -16,6 +16,7 @@ Single source of truth for portable Antigravity customizations (`skills/`, `agen
 | `tools/deploy_to_gamedir.ps1` | Canonical unified content-hashed mod deployment helper (`-Uninstall`, `-IncompatibleModNames`, `-RemoveIncompatibleMods`, Option 1 guards, per-mod markers). |
 | `tools/init_vanilla_cache.ps1` | Populates and verifies the immutable `%LOCALAPPDATA%\cp_broker\vanilla_251_cache` for offline REDscript compilation. |
 | `tools/test_cp_lock.ps1` | Self-contained, sandboxed offline test suite for `cp_lock.ps1`, `deploy_to_gamedir.ps1`, `init_vanilla_cache.ps1`, and sibling repo shims. |
+| `tools/CpGitlCommon.psm1` | Shared PS 5.1 GITL helper module (`CpGitlNativeV1` Win32 focus/Space/capture, broker paths, atomic JSON, managed-game records, hang check, fail-closed `HUMAN_SAVE_GUARD` save-journal recovery, backup pruning). |
 | `tools/install_config_links.ps1` | Installs, verifies, and rolls back per-item NTFS Directory Junctions from `%USERPROFILE%\.gemini\config` into `cp-devkit` (keeping `config\skills` a real directory and leaving `config\plugins` untouched). |
 
 ## Linking Antigravity Config (`tools/install_config_links.ps1`)

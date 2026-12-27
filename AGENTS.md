@@ -1,6 +1,6 @@
 # cp-devkit — Agent Playbook
 
-`cp-devkit` is the canonical single source of truth for portable Antigravity customizations (`skills/`, `agents/`, `rules/`), shared Patch 2.51 docs (`docs/TIMESHARE_ARCHITECTURE.md`, `docs/REDENGINE_251_QUIRKS.md`), and shared Cyberpunk 2077 modding tooling (`tools/cp_lock.ps1`, `tools/deploy_to_gamedir.ps1`, `tools/init_vanilla_cache.ps1`, `tools/test_cp_lock.ps1`, `tools/install_config_links.ps1`) across sibling workspaces (`cb2076`, `cb2078`, `cb2079`, `2076-chars`, `2076-voices`).
+`cp-devkit` is the canonical single source of truth for portable Antigravity customizations (`skills/`, `agents/`, `rules/`), shared Patch 2.51 docs (`docs/TIMESHARE_ARCHITECTURE.md`, `docs/REDENGINE_251_QUIRKS.md`), and shared Cyberpunk 2077 modding tooling (`tools/cp_lock.ps1`, `tools/deploy_to_gamedir.ps1`, `tools/init_vanilla_cache.ps1`, `tools/test_cp_lock.ps1`, `tools/CpGitlCommon.psm1`, `tools/install_config_links.ps1`) across sibling workspaces (`cb2076`, `cb2078`, `cb2079`, `2076-chars`, `2076-voices`).
 
 ## Guardrails
 - **PowerShell 5.1 & 7-bit ASCII**: All `tools/*.ps1` and `tools/*.psm1` files MUST be strictly 7-bit ASCII (zero bytes `> 0x7F`) and Windows PowerShell 5.1-compatible (`Set-StrictMode -Version Latest`, `$ErrorActionPreference = 'Stop'`, no PS 7+ syntax).
