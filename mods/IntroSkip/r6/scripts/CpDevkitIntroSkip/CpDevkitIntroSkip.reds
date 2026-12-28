@@ -35,6 +35,15 @@ protected func HandleMenuItemActivate(data: ref<PauseMenuListItemData>) -> Bool 
   if IsDefined(data) && Equals(data.action, PauseMenuAction.QuickLoad) && this.m_savesCount > 0 && this.m_savesReady {
     this.SetNextInitialLoadingScreen(0ul);
     this.CpIntroSkipUseFastTravelLoadingScreen();
+    if this.m_isModded && !this.IsEnableModVerification() {
+      // Bypass opaque C++ LoadModdedSave(0) for local PC modded saves when Modio
+      // verification is disabled, so vanilla calls LoadLastCheckpoint(false)
+      // immediately after SetNextInitialLoadingScreen(0ul) + FastTravel setup.
+      this.m_isModded = false;
+      let result: Bool = wrappedMethod(data);
+      this.m_isModded = true;
+      return result;
+    }
   }
   return wrappedMethod(data);
 }
@@ -44,7 +53,7 @@ private func LoadGame(controller: ref<LoadListItem>) -> Void {
   let animOptions: inkAnimOptions;
   this.SetNextInitialLoadingScreen(0ul);
   this.CpIntroSkipUseFastTravelLoadingScreen();
-  if controller.IsModded() {
+  if controller.IsModded() && this.IsEnableModVerification() {
     this.m_animProxy = this.PlayLibraryAnimation(this.m_transitToLoadingAnimName, animOptions);
     this.LoadModdedSave(controller.SaveIndex());
     if this.m_enableLoadingTransition {
