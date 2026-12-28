@@ -6,11 +6,14 @@
     Must be invoked under cp_lock.ps1 run -LockProfile gitl_live_test.
     Runs a continuous user session with --launcher-skip -skipStartScreen (NO -save, ZERO Space presses):
       1. Waits for Main Menu to render and settle, then captures introskip_main_menu.png.
-      2. Focuses the window and triggers CONTINUE via keyboard (VK_DOWN to focus top item
-         CONTINUE, then VK_RETURN; ZERO Space presses).
-      3. Confirms Main Menu transitions into the Fast Travel loading screen and settles directly
-         into live 3D gameplay (ZERO Space presses, ZERO recap video, ZERO "Press Space to
-         Continue"), then captures introskip_gameplay.png.
+      2. Focuses the window and triggers CONTINUE by hovering and clicking directly on the
+         CONTINUE button (x=0.125, y=0.402 of client area; fallback VK_RETURN while hovered;
+         ZERO Space presses).
+      3. Requires an actual dark/loading screen transition (rejects false-green submenus such as
+         Load Game or Settings), captures a 3-frame loading burst (load_burst_1..3.png) for
+         flicker inspection, and confirms settlement directly into live 3D gameplay (ZERO Space
+         presses, ZERO recap video, ZERO "Press Space to Continue"), then captures
+         introskip_gameplay.png.
     Optional -TestWithoutSkipStartScreen also probes --launcher-skip alone first.
     Checks r6/logs/redscript_rCURRENT.log for 0 compilation errors and CrashReporter
     (%LOCALAPPDATA%\REDEngine\ReportQueue) for NEW_CRASHES=0.
@@ -35,6 +38,98 @@ if (-not [System.IO.File]::Exists($CommonModule)) {
     throw "Missing shared module: $CommonModule"
 }
 Import-Module $CommonModule -Force
+
+if (-not ('CpIntroSkipMouseV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CpIntroSkipMouseV1 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct INPUTUNION {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool SetCursorPos(int X, int Y);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    public static bool HoverAndClickScreenPoint(int sx, int sy, bool doClick) {
+        SetCursorPos(sx, sy);
+        System.Threading.Thread.Sleep(60);
+
+        // Nudge mouse via SendInput so REDengine registers hover over the menu button
+        INPUT[] nudge = new INPUT[1];
+        nudge[0].type = 0;
+        nudge[0].u.mi.dx = 1;
+        nudge[0].u.mi.dy = 0;
+        nudge[0].u.mi.dwFlags = 0x0001; // MOUSEEVENTF_MOVE
+        SendInput(1, nudge, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(180);
+
+        if (!doClick) {
+            return true;
+        }
+
+        INPUT[] down = new INPUT[1];
+        down[0].type = 0;
+        down[0].u.mi.dwFlags = 0x0002; // MOUSEEVENTF_LEFTDOWN
+        SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(60);
+
+        INPUT[] up = new INPUT[1];
+        up[0].type = 0;
+        up[0].u.mi.dwFlags = 0x0004; // MOUSEEVENTF_LEFTUP
+        uint sent = SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+        return (sent == 1u);
+    }
+}
+'@
+}
+
+function Invoke-ContinueHoverClick {
+    param(
+        [IntPtr]$Hwnd,
+        [double]$NormX,
+        [double]$NormY,
+        [bool]$DoClick
+    )
+    $wx = 0; $wy = 0; $ww = 0; $wh = 0
+    if (-not [CpGitlNativeV1]::TryGetWindowBounds($Hwnd, [ref]$wx, [ref]$wy, [ref]$ww, [ref]$wh)) {
+        return $false
+    }
+    $sx = $wx + [int][Math]::Round($ww * $NormX)
+    $sy = $wy + [int][Math]::Round($wh * $NormY)
+    return [CpIntroSkipMouseV1]::HoverAndClickScreenPoint($sx, $sy, $DoClick)
+}
 
 $GameFull = [System.IO.Path]::GetFullPath($GameDir).TrimEnd('\', '/')
 $GameExe  = Join-Path $GameFull 'bin\x64\Cyberpunk2077.exe'
@@ -143,6 +238,8 @@ function Invoke-ContinuousSession {
     $coldBootSec = -1.0
     $continueLoadSec = -1.0
     $menuInputBlocked = $false
+    $sawLoadingScreen = $false
+    $loadBurstCaptured = 0
 
     try {
         for ($i = 0; $i -lt 30 -and $startTicks -le 0; $i++) {
@@ -210,11 +307,13 @@ function Invoke-ContinuousSession {
         }
         Write-Host ("[{0}] Captured Main Menu: {1} (cold_boot={2:F1}s)" -f $SessionName, $MenuPngPath, $coldBootSec)
 
-        # Step B: Trigger CONTINUE via keyboard (ZERO Space presses)
-        # Main Menu focus initializes at index 2 (LOAD GAME), so 2x VK_UP moves focus
-        # to index 0 (CONTINUE) and VK_RETURN activates CONTINUE.
+        # Step B: Trigger CONTINUE via direct mouse hover+click (ZERO Space presses)
+        # Main Menu spawns with cursor centered and no item highlighted, so hover+click
+        # directly on CONTINUE (x=0.125, y=0.402 of client area); retry also sends VK_RETURN
+        # while hovered.
         $continueStartSec = $sw.Elapsed.TotalSeconds
         $leftMenu = $false
+        $sawLoadingDuringTrigger = $false
         for ($keyTry = 1; $keyTry -le 3 -and -not $leftMenu; $keyTry++) {
             $proc.Refresh()
             if ($proc.HasExited) {
@@ -224,34 +323,34 @@ function Invoke-ContinuousSession {
             if ($hwnd -ne [IntPtr]::Zero) {
                 $null = Invoke-CpForceForegroundWindow -Hwnd $hwnd
                 Start-Sleep -Milliseconds 250
-                if ($keyTry -eq 1) {
-                    Write-Host ("[{0}] Sending 2x VK_UP (focus CONTINUE) + VK_RETURN (attempt 1/3, ZERO Space presses)..." -f $SessionName)
-                    $null = Send-CpKeyPulse -Hwnd $hwnd -Vk 0x26 -Scan 0x48 -IsExtended $true -TryActivate $true
-                    Start-Sleep -Milliseconds 200
-                    $null = Send-CpKeyPulse -Hwnd $hwnd -Vk 0x26 -Scan 0x48 -IsExtended $true -TryActivate $true
-                    Start-Sleep -Milliseconds 300
-                    $null = Send-CpKeyPulse -Hwnd $hwnd -Vk 0x0D -Scan 0x1C -IsExtended $false -TryActivate $true
+                if ($keyTry -le 2) {
+                    Write-Host ("[{0}] Hovering and clicking CONTINUE at (0.125, 0.402) (attempt {1}/3, ZERO Space presses)..." -f $SessionName, $keyTry)
+                    $null = Invoke-ContinueHoverClick -Hwnd $hwnd -NormX 0.125 -NormY 0.402 -DoClick $true
                 } else {
-                    Write-Host ("[{0}] Sending VK_RETURN (attempt {1}/3, ZERO Space presses)..." -f $SessionName, $keyTry)
+                    Write-Host ("[{0}] Hovering CONTINUE at (0.125, 0.402) + VK_RETURN (attempt 3/3, ZERO Space presses)..." -f $SessionName)
+                    $null = Invoke-ContinueHoverClick -Hwnd $hwnd -NormX 0.125 -NormY 0.402 -DoClick $false
+                    Start-Sleep -Milliseconds 150
                     $null = Send-CpKeyPulse -Hwnd $hwnd -Vk 0x0D -Scan 0x1C -IsExtended $false -TryActivate $true
                 }
             }
 
-            # Watch up to 5s for Main Menu to transition (black/loading frame or large visual change)
-            for ($w = 0; $w -lt 10; $w++) {
-                Start-Sleep -Milliseconds 500
+            # Watch up to 4s for Main Menu to transition into dark/loading frame or large visual change
+            for ($w = 0; $w -lt 16; $w++) {
+                Start-Sleep -Milliseconds 250
                 $proc.Refresh()
                 if ($proc.HasExited) { break }
                 $wHwnd = $proc.MainWindowHandle
                 if ($wHwnd -ne [IntPtr]::Zero) {
-                    $okP = Capture-CpGameWindowPng -Hwnd $wHwnd -OutPath $probePng -MaxAttempts 1 -SleepMs 100
+                    $okP = Capture-CpGameWindowPng -Hwnd $wHwnd -OutPath $probePng -MaxAttempts 1 -SleepMs 80
                     if (-not $okP) {
                         $leftMenu = $true
+                        $sawLoadingDuringTrigger = $true
                         break
                     }
                     $curSig = Get-CenterGridSignature -PngPath $probePng
-                    if ($null -eq $curSig -or -not $curSig.Rendered) {
+                    if ($null -eq $curSig -or -not $curSig.Rendered -or $curSig.MeanLuma -lt 12.0 -or $curSig.LitSamples -lt 32) {
                         $leftMenu = $true
+                        $sawLoadingDuringTrigger = $true
                         break
                     }
                     $diff = Measure-GridDifference -SigA $menuSig -SigB $curSig
@@ -271,14 +370,13 @@ function Invoke-ContinuousSession {
                 throw "Session '$SessionName': Main Menu did not transition after keyboard CONTINUE."
             }
         } else {
-            Write-Host ("[{0}] CONTINUE triggered (left Main Menu at +{1:F1}s); waiting for Fast Travel load to finish into live gameplay (ZERO Space presses)..." -f $SessionName, ($sw.Elapsed.TotalSeconds - $continueStartSec))
+            Write-Host ("[{0}] CONTINUE triggered (left Main Menu at +{1:F1}s); verifying real loading screen + burst capture + live gameplay (ZERO Space presses)..." -f $SessionName, ($sw.Elapsed.TotalSeconds - $continueStartSec))
             $firstGameplaySec = -1.0
             $gameplayCaptured = $false
-            $sawDarkOrLoading = $false
+            $sawLoadingScreen = $sawLoadingDuringTrigger
+            $loadingProbeCount = if ($sawLoadingDuringTrigger) { 1 } else { 0 }
             $loadDeadlineSec = $continueStartSec + $ContinueTimeoutSec
-
-            # Wait briefly so we pass the initial menu fade into the Fast Travel loading screen
-            Start-Sleep -Seconds 5
+            $loadingDetectDeadlineSec = $continueStartSec + 14.0
 
             while ($sw.Elapsed.TotalSeconds -lt $loadDeadlineSec) {
                 $proc.Refresh()
@@ -287,26 +385,52 @@ function Invoke-ContinuousSession {
                 }
                 $hwnd = $proc.MainWindowHandle
                 if ($hwnd -ne [IntPtr]::Zero -and [CpGitlNativeV1]::IsWindowResponsive($hwnd)) {
-                    $okP = Capture-CpGameWindowPng -Hwnd $hwnd -OutPath $probePng -MaxAttempts 2 -SleepMs 150
+                    $okP = Capture-CpGameWindowPng -Hwnd $hwnd -OutPath $probePng -MaxAttempts 1 -SleepMs 100
+                    $isLoadingFrame = $false
+                    $curSig = $null
                     if (-not $okP) {
-                        $sawDarkOrLoading = $true
-                        $firstGameplaySec = -1.0
+                        $isLoadingFrame = $true
                     } else {
                         $curSig = Get-CenterGridSignature -PngPath $probePng
-                        if ($null -eq $curSig -or -not $curSig.Rendered) {
-                            $sawDarkOrLoading = $true
-                            $firstGameplaySec = -1.0
+                        if ($null -eq $curSig -or -not $curSig.Rendered -or $curSig.MeanLuma -lt 12.0 -or $curSig.LitSamples -lt 32) {
+                            $isLoadingFrame = $true
+                        }
+                    }
+
+                    if ($isLoadingFrame) {
+                        $sawLoadingScreen = $true
+                        $loadingProbeCount++
+                        $firstGameplaySec = -1.0
+
+                        # Capture a quick 3-frame burst during loading for flicker inspection
+                        if ($loadBurstCaptured -eq 0) {
+                            for ($b = 1; $b -le 3; $b++) {
+                                $burstPath = Join-Path $OutDir ("load_burst_{0}.png" -f $b)
+                                $okBurst = Capture-CpGameWindowPng -Hwnd $hwnd -OutPath $burstPath -MaxAttempts 1 -SleepMs 50
+                                if ($okBurst) {
+                                    $loadBurstCaptured++
+                                }
+                                if ($b -lt 3) {
+                                    Start-Sleep -Milliseconds 150
+                                }
+                            }
+                            Write-Host ("[{0}] Captured {1}/3 loading burst frame(s) in {2}" -f $SessionName, $loadBurstCaptured, $OutDir)
+                        }
+                    } else {
+                        # Bright/rendered frame: reject false-green submenus (Load Game / Settings)
+                        if (-not $sawLoadingScreen) {
+                            if ($sw.Elapsed.TotalSeconds -ge $loadingDetectDeadlineSec) {
+                                $failPng = Join-Path $OutDir ("{0}_false_green_submenu.png" -f $SessionName)
+                                $null = Capture-CpGameWindowPng -Hwnd $hwnd -OutPath $failPng -MaxAttempts 2 -SleepMs 100
+                                throw ("Session '{0}': Never observed a dark/loading screen transition within 14s after CONTINUE (saved diagnostic frame: {1}). Likely opened Load Game / Settings submenu instead of loading a save." -f $SessionName, $failPng)
+                            }
                         } else {
                             $diffFromMenu = Measure-GridDifference -SigA $menuSig -SigB $curSig
-                            # Fast Travel loading screen is dark/sparse; live 3D gameplay (including dim indoor apartments) has MeanLuma >= 12 and LitSamples >= 32
-                            if ($curSig.MeanLuma -lt 12.0 -or $curSig.LitSamples -lt 32) {
-                                $sawDarkOrLoading = $true
-                                $firstGameplaySec = -1.0
-                            } elseif ($diffFromMenu -ge 18.0 -and ($sawDarkOrLoading -or (($sw.Elapsed.TotalSeconds - $continueStartSec) -ge 15.0))) {
+                            if ($diffFromMenu -ge 18.0) {
                                 if ($firstGameplaySec -lt 0) {
                                     $firstGameplaySec = $sw.Elapsed.TotalSeconds
                                     $continueLoadSec = $firstGameplaySec - $continueStartSec
-                                    Write-Host ("[{0}] Live gameplay frame appeared at +{1:F1}s after CONTINUE (luma={2:F1}); settling {3}s..." -f $SessionName, $continueLoadSec, $curSig.MeanLuma, $GameplaySettleSec)
+                                    Write-Host ("[{0}] Post-load live gameplay frame appeared at +{1:F1}s after CONTINUE (luma={2:F1}, loading_probes={3}); settling {4}s..." -f $SessionName, $continueLoadSec, $curSig.MeanLuma, $loadingProbeCount, $GameplaySettleSec)
                                 } elseif (($sw.Elapsed.TotalSeconds - $firstGameplaySec) -ge $GameplaySettleSec) {
                                     for ($capTry = 1; $capTry -le 8; $capTry++) {
                                         $proc.Refresh()
@@ -319,8 +443,11 @@ function Invoke-ContinuousSession {
                                             if ($okCap) {
                                                 $gSig = Get-CenterGridSignature -PngPath $GameplayPngPath
                                                 if ($null -ne $gSig -and $gSig.Rendered) {
-                                                    $gameplayCaptured = $true
-                                                    break
+                                                    $gDiff = Measure-GridDifference -SigA $menuSig -SigB $gSig
+                                                    if ($gDiff -ge 18.0) {
+                                                        $gameplayCaptured = $true
+                                                        break
+                                                    }
                                                 }
                                             }
                                         }
@@ -333,13 +460,17 @@ function Invoke-ContinuousSession {
                         }
                     }
                 }
-                Start-Sleep -Milliseconds 1000
+                if (-not $sawLoadingScreen) {
+                    Start-Sleep -Milliseconds 250
+                } else {
+                    Start-Sleep -Milliseconds 500
+                }
             }
 
             if (-not $gameplayCaptured) {
-                throw ("Session '{0}': Timed out after {1}s waiting for live gameplay after CONTINUE." -f $SessionName, $ContinueTimeoutSec)
+                throw ("Session '{0}': Timed out after {1}s waiting for post-load live gameplay after CONTINUE (saw_loading={2})." -f $SessionName, $ContinueTimeoutSec, $sawLoadingScreen)
             }
-            Write-Host ("[{0}] Captured live gameplay: {1} (continue_load={2:F1}s)" -f $SessionName, $GameplayPngPath, $continueLoadSec)
+            Write-Host ("[{0}] Captured live gameplay: {1} (continue_load={2:F1}s, load_burst={3}/3)" -f $SessionName, $GameplayPngPath, $continueLoadSec, $loadBurstCaptured)
         }
 
         if ([System.IO.File]::Exists($probePng)) {
@@ -376,14 +507,16 @@ function Invoke-ContinuousSession {
     }
 
     return [ordered]@{
-        SessionName      = $SessionName
-        ColdBootS        = [Math]::Round($coldBootSec, 1)
-        ContinueLoadS    = [Math]::Round($continueLoadSec, 1)
-        MenuInputBlocked = $menuInputBlocked
-        MenuPng          = $MenuPngPath
-        GameplayPng      = $GameplayPngPath
-        NewCrashes       = $newCrashes
-        RedscriptErrors  = $redscriptErrors
+        SessionName       = $SessionName
+        ColdBootS         = [Math]::Round($coldBootSec, 1)
+        ContinueLoadS     = [Math]::Round($continueLoadSec, 1)
+        MenuInputBlocked  = $menuInputBlocked
+        SawLoadingScreen  = $sawLoadingScreen
+        LoadBurstCaptured = $loadBurstCaptured
+        MenuPng           = $MenuPngPath
+        GameplayPng       = $GameplayPngPath
+        NewCrashes        = $newCrashes
+        RedscriptErrors   = $redscriptErrors
     }
 }
 
@@ -393,12 +526,12 @@ $gameplayPng = Join-Path $OutDir 'introskip_gameplay.png'
 if ($TestWithoutSkipStartScreen) {
     $res0 = Invoke-ContinuousSession -SessionName 'launcher_skip_only' -ArgList @('--launcher-skip') -MenuPngPath (Join-Path $OutDir 'introskip_main_menu_no_skipstart.png') -GameplayPngPath $gameplayPng -AllowBlockedInputFallback $true
     if (-not $res0.MenuInputBlocked) {
-        Write-Output ("LIVE_VERIFY_OK cold_boot_input_blocked_without_skipstartscreen=false cold_boot_s={0} continue_load_s={1} main_menu_png={2} gameplay_png={3} new_crashes=0 redscript_errors=0" -f $res0.ColdBootS, $res0.ContinueLoadS, $res0.MenuPng, $gameplayPng)
+        Write-Output ("LIVE_VERIFY_OK cold_boot_input_blocked_without_skipstartscreen=false cold_boot_s={0} continue_load_s={1} saw_loading={2} load_burst={3} main_menu_png={4} gameplay_png={5} new_crashes=0 redscript_errors=0" -f $res0.ColdBootS, $res0.ContinueLoadS, $res0.SawLoadingScreen, $res0.LoadBurstCaptured, $res0.MenuPng, $gameplayPng)
         exit 0
     }
     Start-Sleep -Seconds 3
 }
 
 $res = Invoke-ContinuousSession -SessionName 'with_skipstartscreen' -ArgList @('--launcher-skip', '-skipStartScreen') -MenuPngPath $menuPng -GameplayPngPath $gameplayPng -AllowBlockedInputFallback $false
-Write-Output ("LIVE_VERIFY_OK cold_boot_s={0} continue_load_s={1} main_menu_png={2} gameplay_png={3} new_crashes=0 redscript_errors=0" -f $res.ColdBootS, $res.ContinueLoadS, $menuPng, $gameplayPng)
+Write-Output ("LIVE_VERIFY_OK cold_boot_s={0} continue_load_s={1} saw_loading={2} load_burst={3} main_menu_png={4} gameplay_png={5} new_crashes=0 redscript_errors=0" -f $res.ColdBootS, $res.ContinueLoadS, $res.SawLoadingScreen, $res.LoadBurstCaptured, $menuPng, $gameplayPng)
 exit 0

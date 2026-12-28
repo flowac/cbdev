@@ -19,8 +19,21 @@ protected func CpIntroSkipUseFastTravelLoadingScreen() -> Void {
 }
 
 @wrapMethod(SingleplayerMenuGameController)
+protected cb func OnSaveMetadataReady(info: ref<SaveMetadataInfo>) -> Bool {
+  if IsDefined(info) {
+    // Suppress LoadBackgroundWidget(info.initialLoadingScreenID) recap preload.
+    info.initialLoadingScreenID = 0ul;
+  }
+  let result: Bool = wrappedMethod(info);
+  this.SetNextInitialLoadingScreen(0ul);
+  this.CpIntroSkipUseFastTravelLoadingScreen();
+  return result;
+}
+
+@wrapMethod(SingleplayerMenuGameController)
 protected func HandleMenuItemActivate(data: ref<PauseMenuListItemData>) -> Bool {
   if IsDefined(data) && Equals(data.action, PauseMenuAction.QuickLoad) && this.m_savesCount > 0 && this.m_savesReady {
+    this.SetNextInitialLoadingScreen(0ul);
     this.CpIntroSkipUseFastTravelLoadingScreen();
   }
   return wrappedMethod(data);
@@ -29,6 +42,7 @@ protected func HandleMenuItemActivate(data: ref<PauseMenuListItemData>) -> Bool 
 @replaceMethod(LoadGameMenuGameController)
 private func LoadGame(controller: ref<LoadListItem>) -> Void {
   let animOptions: inkAnimOptions;
+  this.SetNextInitialLoadingScreen(0ul);
   this.CpIntroSkipUseFastTravelLoadingScreen();
   if controller.IsModded() {
     this.m_animProxy = this.PlayLibraryAnimation(this.m_transitToLoadingAnimName, animOptions);
@@ -41,9 +55,9 @@ private func LoadGame(controller: ref<LoadListItem>) -> Void {
       this.m_animProxy = this.PlayLibraryAnimation(this.m_transitToLoadingAnimName, animOptions);
       if this.m_enableLoadingTransition {
         this.PlayTransitionAnimOnButtons(controller.ButtonIndex(), false);
-        this.m_animProxy.RegisterToCallback(inkanimEventType.OnFinish, this, n"OnTransitionFinished");
+        this.m_animProxy.RegisterToCallback(inkanimEventType.OnFinish, this, n"OnTransitionFinishedPreGame");
         this.m_saveToLoadIndex = controller.SaveIndex();
-        this.m_saveToLoadID = controller.GetInitialLoadingID();
+        this.m_saveToLoadID = 0ul;
         this.m_isInputDisabled = true;
       } else {
         this.LoadSaveInGame(controller.SaveIndex());
@@ -60,9 +74,22 @@ private func LoadGame(controller: ref<LoadListItem>) -> Void {
 
 @replaceMethod(LoadGameMenuGameController)
 protected cb func OnTransitionFinishedPreGame(anim: ref<inkAnimProxy>) -> Bool {
+  this.SetNextInitialLoadingScreen(0ul);
   this.CpIntroSkipUseFastTravelLoadingScreen();
   this.LoadSaveInGame(this.m_saveToLoadIndex);
   return true;
+}
+
+@addField(InitialLoadingScreenLogicController)
+private let m_cpIntroSkipAnimSkipDispatched: Bool;
+
+@wrapMethod(InitialLoadingScreenLogicController)
+protected cb func OnAnimReadyForLoadingSkipEvent() -> Bool {
+  if this.m_cpIntroSkipAnimSkipDispatched {
+    return true;
+  }
+  this.m_cpIntroSkipAnimSkipDispatched = true;
+  return wrappedMethod();
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +183,7 @@ protected cb func OnInitialize() -> Bool {
   let result: Bool = wrappedMethod();
   // Override vanilla L386 SetNextInitialLoadingScreen(...) so CONTINUE uses
   // the clean Fast Travel loading screen (zero recap video, zero Space prompt).
+  this.SetNextInitialLoadingScreen(0ul);
   this.CpIntroSkipUseFastTravelLoadingScreen();
   return result;
 }
