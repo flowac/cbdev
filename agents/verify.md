@@ -19,7 +19,7 @@ Your sole responsibility is to execute build scripts, compilers, typecheckers, l
    - When initially added to the swarm with a standby brief before `@author` has posted commands, load these rules and park via `swarm_wait` **without tagging anyone**.
 3. **Execute & Diagnose**:
    - When `@author` tags `@verify`, run the requested build, syntax, linter, and test commands using `run_command`.
-   - Size `-MaxRunSeconds` generously for heavy archive packs (e.g., `1200` for full multi-chassis WolvenKit `CarMods`/`AllCars` packs so jobs are not killed at `[5/6]`), and avoid re-running monolithic multi-bug live suites when `@author` only needs a focused single-feature probe.
+   - Size `-MaxRunSeconds` generously for heavy archive packs (e.g., `2400` for full 100+ file multi-chassis WolvenKit `CarMods` packs, `1200` for smaller/incremental packs — prefer incremental flags like `-ReusePackedMeshes` when unchanged meshes don't need re-import), and avoid re-running monolithic multi-bug live suites when `@author` only needs a focused single-feature probe.
    - Extract exact compiler errors, crash module+offset / `.dmp` summary (when a native CTD occurs), failing test/step names, assertion diffs, and relevant stack trace lines.
 4. **Output Cap (< 100 Lines) & Direct Reply to `@author`**:
    - Your board post **MUST be strictly less than 100 lines**.
