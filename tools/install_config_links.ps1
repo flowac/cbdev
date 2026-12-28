@@ -84,6 +84,29 @@ function Get-NormalizedJunctionTarget {
     return [IO.Path]::GetFullPath([string]$t).TrimEnd('\')
 }
 
+function Get-DevkitSkillsConfigPathString {
+    $skillsTarget = [IO.Path]::GetFullPath((Join-Path $DevkitRoot 'skills')).TrimEnd('\')
+    $homeNorm = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+    if ($skillsTarget.StartsWith(($homeNorm + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        $sub = $skillsTarget.Substring($homeNorm.Length + 1).Replace('\', '/')
+        return ('~/' + $sub)
+    }
+    return $skillsTarget.Replace('\', '/')
+}
+
+function Resolve-SkillsEntryPath {
+    param([Parameter(Mandatory = $true)][string]$EntryPath)
+    $p = $EntryPath.Trim()
+    if ($p.StartsWith('~/') -or $p.StartsWith('~\')) {
+        $rel = $p.Substring(2).Replace('/', '\')
+        return [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $rel)).TrimEnd('\')
+    }
+    if ([IO.Path]::IsPathRooted($p)) {
+        return [IO.Path]::GetFullPath($p.Replace('/', '\')).TrimEnd('\')
+    }
+    return [IO.Path]::GetFullPath((Join-Path $ConfigDir ($p.Replace('/', '\')))).TrimEnd('\')
+}
+
 function Invoke-Verify {
     $errors = New-Object System.Collections.Generic.List[string]
 
@@ -97,6 +120,35 @@ function Invoke-Verify {
     $pluginsDir = Join-Path $ConfigDir 'plugins'
     if (-not (Test-Path -LiteralPath $pluginsDir)) {
         $errors.Add("Missing plugins directory (expected untouched): $pluginsDir")
+    }
+
+    # Native <skills> discovery requires skills.json pointing to real cp-devkit\skills
+    # (Windows directory scanners skip ReparsePoint child entries under config\skills\*)
+    $skillsJsonPath = Join-Path $ConfigDir 'skills.json'
+    $expectedSkillsTarget = [IO.Path]::GetFullPath((Join-Path $DevkitRoot 'skills')).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $skillsJsonPath)) {
+        $errors.Add("Missing skills.json for native Antigravity skill discovery: $skillsJsonPath")
+    } else {
+        try {
+            $sj = Get-Content -LiteralPath $skillsJsonPath -Raw | ConvertFrom-Json
+            $matchedEntry = $false
+            if ($null -ne $sj -and ($sj.PSObject.Properties.Name -contains 'entries') -and $null -ne $sj.entries) {
+                foreach ($ent in @($sj.entries)) {
+                    if ($null -ne $ent -and ($ent.PSObject.Properties.Name -contains 'path') -and -not [string]::IsNullOrWhiteSpace([string]$ent.path)) {
+                        $resolvedEnt = Resolve-SkillsEntryPath -EntryPath ([string]$ent.path)
+                        if ($resolvedEnt -ieq $expectedSkillsTarget) {
+                            $matchedEntry = $true
+                            break
+                        }
+                    }
+                }
+            }
+            if (-not $matchedEntry) {
+                $errors.Add("skills.json does not contain an entry resolving to '$expectedSkillsTarget': $skillsJsonPath")
+            }
+        } catch {
+            $errors.Add("Failed to parse skills.json ($skillsJsonPath): $($_.Exception.Message)")
+        }
     }
 
     foreach ($rel in $ManagedRelPaths) {
@@ -160,7 +212,7 @@ function Invoke-Verify {
         return $false
     }
 
-    Write-Host "[PASS] Verified $($ManagedRelPaths.Count) junctions, real config\skills dir, untouched config\plugins dir, $checkedCount managed files, and 2076-chars SKILL.md parity."
+    Write-Host "[PASS] Verified $($ManagedRelPaths.Count) junctions, skills.json discovery manifest, real config\skills dir, untouched config\plugins dir, $checkedCount managed files, and 2076-chars SKILL.md parity."
     return $true
 }
 
@@ -213,6 +265,53 @@ if ($Install) {
         Write-Host "[LINK] $rel -> $targetPath"
     }
 
+    $skillsJsonPath = Join-Path $ConfigDir 'skills.json'
+    $bakSkillsJson = Join-Path $BackupDir 'skills.json'
+    $bakNoSkillsJsonSentinel = Join-Path $BackupDir 'skills.json.absent'
+    $desiredEntryStr = Get-DevkitSkillsConfigPathString
+    $expectedSkillsTarget = [IO.Path]::GetFullPath((Join-Path $DevkitRoot 'skills')).TrimEnd('\')
+
+    if ((-not (Test-Path -LiteralPath $bakSkillsJson)) -and (-not (Test-Path -LiteralPath $bakNoSkillsJsonSentinel))) {
+        if (-not (Test-Path -LiteralPath $BackupDir)) {
+            New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+        }
+        if (Test-Path -LiteralPath $skillsJsonPath) {
+            Copy-Item -LiteralPath $skillsJsonPath -Destination $bakSkillsJson -Force
+        } else {
+            [IO.File]::WriteAllText($bakNoSkillsJsonSentinel, 'absent', [System.Text.Encoding]::ASCII)
+        }
+    }
+
+    $entriesList = New-Object System.Collections.ArrayList
+    $inheritsVal = $null
+    if (Test-Path -LiteralPath $skillsJsonPath) {
+        $existingObj = Get-Content -LiteralPath $skillsJsonPath -Raw | ConvertFrom-Json
+        if ($null -ne $existingObj) {
+            if ($existingObj.PSObject.Properties.Name -contains 'inherits') {
+                $inheritsVal = $existingObj.inherits
+            }
+            if (($existingObj.PSObject.Properties.Name -contains 'entries') -and $null -ne $existingObj.entries) {
+                foreach ($e in @($existingObj.entries)) {
+                    if ($null -ne $e -and ($e.PSObject.Properties.Name -contains 'path')) {
+                        $res = Resolve-SkillsEntryPath -EntryPath ([string]$e.path)
+                        if ($res -ine $expectedSkillsTarget) {
+                            [void]$entriesList.Add($e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    [void]$entriesList.Add([ordered]@{ path = $desiredEntryStr })
+    $outManifest = [ordered]@{}
+    if ($null -ne $inheritsVal) {
+        $outManifest['inherits'] = $inheritsVal
+    }
+    $outManifest['entries'] = @($entriesList.ToArray())
+    $jsonText = ($outManifest | ConvertTo-Json -Depth 6) + "`r`n"
+    [IO.File]::WriteAllText($skillsJsonPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "[MANIFEST] $skillsJsonPath -> $desiredEntryStr"
+
     $ok = Invoke-Verify
     if (-not $ok) { exit 1 }
     exit 0
@@ -250,6 +349,19 @@ if ($Rollback) {
         $linkPath = Join-Path $ConfigDir $rel
         if (-not (Test-Path -LiteralPath $linkPath) -or (Test-IsReparsePoint -Path $linkPath)) {
             throw "Rollback verification failed for $linkPath"
+        }
+    }
+
+    $skillsJsonPath = Join-Path $ConfigDir 'skills.json'
+    $bakSkillsJson = Join-Path $BackupDir 'skills.json'
+    $bakNoSkillsJsonSentinel = Join-Path $BackupDir 'skills.json.absent'
+    if (Test-Path -LiteralPath $bakSkillsJson) {
+        Copy-Item -LiteralPath $bakSkillsJson -Destination $skillsJsonPath -Force
+        Write-Host "[RESTORE] $bakSkillsJson -> $skillsJsonPath"
+    } elseif (Test-Path -LiteralPath $bakNoSkillsJsonSentinel) {
+        if (Test-Path -LiteralPath $skillsJsonPath) {
+            Remove-Item -LiteralPath $skillsJsonPath -Force
+            Write-Host "[REMOVE] Removed $skillsJsonPath"
         }
     }
 
