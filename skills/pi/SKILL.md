@@ -73,6 +73,9 @@ stateDiagram-v2
    - Every worker can read the entire shared board (`read_board`). When handing off from Stage 1 -> 2, 2 -> 3, or 2 -> 4, refer to earlier outputs by their board sequence number (e.g., `"Synthesize the Stage 1 findings in #2 and #3"` or `"Implement the plan in #6"`). Never copy-paste summaries or plans across messages.
 5. **Quota Fallback**:
    - If a worker's model hits quota exhaustion (`swarm{action: "models"}` shows `0%` or `RESOURCE_EXHAUSTED`), tell the user which model ran out and ask before switching or use `swarm{action: "model", name: "<worker>", model: "..."}` per user preference—never `kill` and re-`add`.
+6. **Pass Relevant Guardrails & Domain Skills in Every Worker Brief**:
+   - Fresh workers start with zero memory of files you read. Whenever the workspace has guardrail docs or domain skills relevant to the task (e.g., workspace `AGENTS.md`, `../cp-devkit/docs/REDENGINE_251_QUIRKS.md`, `../cp-devkit/docs/TIMESHARE_ARCHITECTURE.md`, `<home>/.gemini/config/skills/cp2077-blender-car/SKILL.md`, or `<home>/.gemini/config/skills/cp2077-blender-char/SKILL.md`), explicitly list those paths in Stage 1 (`ingest`), Stage 2 (`plan`), and Stage 4 (`author`) briefs and instruct them to read the applicable sections **before** designing or editing.
+   - For heavy live-game or multi-bug test loops, instruct `@plan`/`@author`/`@verify` to debug with focused single-feature probe scenarios first and reserve monolithic multi-feature E2E suites for final sign-off.
 
 ---
 
@@ -91,7 +94,7 @@ stateDiagram-v2
          "name": "ingest",
          "model": "gemini-helium-high",
          "workspace": "inherit",
-         "brief": "You are Stage 1 (ingest). First read <home>/.gemini/config/agents/ingest.md and strictly follow all rules (READ-ONLY—never edit files or run mutating commands; read >= 400 lines per read_file call; output <= 200 lines). Research the following for user task '<task>': <direction>. Post your structured <=200-line findings to the board tagging @coordinator."
+         "brief": "You are Stage 1 (ingest). First read <home>/.gemini/config/agents/ingest.md and any relevant guardrail/skill docs (<doc_and_skill_paths>), and strictly follow all rules (READ-ONLY—never edit files or run mutating commands; read >= 400 lines per read_file call; output <= 200 lines). Research the following for user task '<task>': <direction>. Post your structured <=200-line findings to the board tagging @coordinator."
        }
        ```
      - Multiple parallel directions ($k > 1$): pass `tasks: ["Direction 1: ...", "Direction 2: ..."]` on the single `add` call (spawning `ingest-1`..`ingest-k` in parallel, all pinned to `"gemini-helium-high"`).
@@ -125,7 +128,7 @@ stateDiagram-v2
    - `model`: `"gemini-4-neon-high"`
    - `workspace`: `"inherit"`
    - `brief` / message:
-     *"You are Stage 2 (plan). Read `<home>/.gemini/config/agents/plan.md` and follow its rules (READ-ONLY—never edit files). User request: `<user_request>`. Read the Stage 1 ingest findings in `#<seq_list>` and produce a concise, high-signal implementation plan: be concise in prose, give good ideas room to breathe on architecture/UX/craft, avoid premature artificial rules or arbitrary limits, and specify TDD tests only where they genuinely matter (no unnecessary boilerplate tests). Post the plan on the board tagging `@coordinator`."*
+     *"You are Stage 2 (plan). Read `<home>/.gemini/config/agents/plan.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`), and follow their rules (READ-ONLY—never edit files). User request: `<user_request>`. Read the Stage 1 ingest findings in `#<seq_list>` and produce a concise, high-signal implementation plan: be concise in prose, give good ideas room to breathe on architecture/UX/craft, avoid premature artificial rules or arbitrary limits, and specify TDD tests only where they genuinely matter (focused single-feature probes for live inner loops, full E2E only for final sign-off). Post the plan on the board tagging `@coordinator`."*
 4. Call `swarm_wait{since: <last_seen_seq>}`.
 
 ---
@@ -159,7 +162,7 @@ stateDiagram-v2
      - `model`: `"gemini-4-neon-medium"`
      - `workspace`: `"inherit"`
      - `brief` / message:
-       *"You are Stage 4 (author). Read `<home>/.gemini/config/agents/author.md` and implement the plan in `#<final_plan_seq>` using pragmatic TDD where it matters (write/update tests first for core logic/state/contracts/regressions—do not blindly create unnecessary boilerplate tests) and good engineering/design judgment where details are left open. Do NOT run heavy test loops yourself—instead, tag `@verify` on the board with the exact build/test commands to execute (do NOT write an @-mention of coordinator during `author <-> verify` iterations). Iterate with `@verify` unlimited times until `@verify` posts `Status: PASS`, then post your implementation summary, list of changed files, and the passing `#<verify_seq>` tagging `@` + `coordinator`."*
+       *"You are Stage 4 (author). Read `<home>/.gemini/config/agents/author.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`) before editing, then implement the plan in `#<final_plan_seq>` using pragmatic TDD where it matters (write/update tests first for core logic/state/contracts/regressions—do not blindly create unnecessary boilerplate tests) and good engineering/design judgment where details are left open. Do NOT run heavy test loops yourself—instead, tag `@verify` on the board with the exact build/test commands to execute (use focused single-feature probes during inner debug loops and reserve monolithic multi-feature E2E suites for final sign-off; do NOT write an @-mention of coordinator during `author <-> verify` iterations). Iterate with `@verify` unlimited times until `@verify` posts `Status: PASS`, then post your implementation summary, list of changed files, and the passing `#<verify_seq>` tagging `@` + `coordinator`."*
 4. Call `swarm_wait{since: <last_seen_seq>}` while `@author` and `@verify` complete their peer-to-peer TDD loop.
 5. **Pipeline Completion (No Stage 6 Review)**:
    - When `@author` wakes you after `@verify` confirms `Status: PASS` (`#<author_seq>`, `#<verify_seq>`):

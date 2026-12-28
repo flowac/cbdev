@@ -27,6 +27,7 @@ Reusable Cyberpunk 2077 Patch 2.51 engineering reference covering REDscript 1.0.
 3. **Public Enums Only**: Always declare `public enum`.
 4. **No Mixed `wref<T>` / `ref<T>` Ternaries**: REDscript 1.0.5 rejects mixing `wref<T>` and `ref<T>` in a single ternary (`TYPE_ERR`). Assign to a `ref<T>` local and branch with `if !IsDefined(local)`.
 5. **Abstract `inkBorder`**: `inkBorder` is `importonly abstract` - never call `new inkBorder()`.
+6. **16-Bit Bytecode Jump Offset Limit**: REDscript 1.0.5 uses 16-bit relative branch offsets inside a single function body. Keep giant monolithic UI renderers (e.g., multi-popup ECU/console screens) split into per-popup or per-section helper functions so branches never overflow during compilation.
 
 ---
 
@@ -174,6 +175,11 @@ Reusable Cyberpunk 2077 Patch 2.51 engineering reference covering REDscript 1.0.
 2. **Lua <-> REDscript Boundaries**: Never reference REDscript module-scoped enums or static methods on system instances from Lua (expose instance wrapper methods). CET 1.39 auto-injects the leading `GameInstance` parameter on REDscript instance methods.
 3. **Save Loading, Press-Space-to-Continue & Frame-Time Hygiene**: Never let `OnQuickLoadSavesReady` overwrite `savesList`; clear `saveController = nil` on `OnUninitialize`; clamp `dt <= 0.25` in `onUpdate` so loading hitches do not expire timeouts in one tick; track post-load readiness via `EngineTime.ToFloat(Game.GetSimTime())` rather than `GetGameTimeStamp()` so time-of-day-frozen epilogue saves do not stall; wait for `UI_System.IsInMenu == false` after cross-map teleports.
 4. **Hands-Free "Press Space to Continue" Dismissal (`SendInput` Scancode `0x39`)**: Cyberpunk 2077 ignores pure `VK_SPACE` (`keybd_event`) without hardware scancode or unfocused windows. Always pair `-skipStartScreen --launcher-skip` + `EngagementScreenGameController` / `InitialLoadingScreenLogicController` observers with restoring/foregrounding the game window (`ShowWindow(hWnd, SW_RESTORE)` + `SetForegroundWindow(hWnd)` + `50ms` sleep) and sending `SendInput` with hardware scancode `0x39` + `KEYEVENTF_SCANCODE` (`0x0008`), `50ms` sleep, `KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP` (`0x000A`). Gate strictly on `!simAdvancing && !onMainMenu` across `inEngagement || inInitUser || loadingSkipReady || inInitialLoading || (AllowLoadingSkipPulse && !isPreGame)` (plus `>= 8s` boot fallback before `gitl_ready.json` exists), throttled to `>= 1.5s`, and pass `AllowLoadingSkipPulse = true` during both initial boot AND every `load_save` RPC so loading screens dismiss reliably before `isGameplayFullyReady()`.
+5. **`waitGameplayReadyStep` Prerequisite & Tight Debug-Loop Hygiene**:
+   - Always place `helpers.waitGameplayReadyStep("wait_ready", 0.5)` as step 1 of any showcase or spawn scenario before `PrepareShowcaseStage()` / vehicle spawn calls so the scenario does not race post-load streaming settle.
+   - **Split Probes vs. Final E2E**: Never debug individual fixes inside a monolithic 10-bug E2E scenario (late-step timeouts waste 2–4 min per retry re-running unrelated steps). Iterate against a focused 1-feature probe scenario until green, and run the full E2E suite once at final sign-off.
+   - **Crash Triage Before Live Bisect**: On native CTD (`0xC0000005`), immediately check the crash module+offset (`report.txt` / `.dmp`) and affected vehicle component counts (`<= 235` budget) before running serial one-change live GITL bisects.
+   - **Large WolvenKit Pack Timeout**: Pass `-MaxRunSeconds 1200` on full multi-chassis `CarMods` / `AllCars` `wkit_export_import` pack runs (`600s` can kill `[5/6]` packing mid-archive).
 
 ### 8.5 Gameplay-Flow GITL Verification Contract (Anti-False-Green Rules)
 
