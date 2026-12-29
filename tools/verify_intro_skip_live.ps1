@@ -31,9 +31,11 @@ param(
     [string]$SavedGamesDir = '',
     [string]$OutDir = '',
     [int]$ColdBootTimeoutSec = 150,
+    [int]$MaxColdBootSec = 45,
     [int]$MainMenuSettleSec = 10,
     [int]$ContinueTimeoutSec = 150,
     [int]$GameplaySettleSec = 14,
+    [switch]$DirectExe,
     [switch]$DisableDevCet,
     [switch]$KeepDevCet,
     [switch]$NoRestoreDevCet,
@@ -145,6 +147,10 @@ $GameFull = [System.IO.Path]::GetFullPath($GameDir).TrimEnd('\', '/')
 $GameExe  = Join-Path $GameFull 'bin\x64\Cyberpunk2077.exe'
 if (-not [System.IO.File]::Exists($GameExe)) {
     throw "Cyberpunk2077.exe not found: $GameExe"
+}
+$PrelauncherExe = Join-Path $GameFull 'REDprelauncher.exe'
+if (-not $DirectExe -and -not [System.IO.File]::Exists($PrelauncherExe)) {
+    throw "REDprelauncher.exe not found: $PrelauncherExe (pass -DirectExe to launch Cyberpunk2077.exe directly)."
 }
 
 $RedscriptLog = Join-Path $GameFull 'r6\logs\redscript_rCURRENT.log'
@@ -302,9 +308,35 @@ function Invoke-ContinuousSession {
         throw "Refusing session '$SessionName': Cyberpunk2077 is already running (PID $($existing[0].Id))."
     }
 
-    Write-Host ("[{0}] Launching: {1} {2}" -f $SessionName, $GameExe, ($ArgList -join ' '))
+    $launchFileTimeMin = [DateTime]::UtcNow.AddSeconds(-2).ToFileTimeUtc()
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-Process -FilePath $GameExe -ArgumentList $ArgList -WorkingDirectory (Split-Path -Parent $GameExe) -PassThru
+    $proc = $null
+    if ($DirectExe) {
+        Write-Host ("[{0}] Launching direct: {1} {2}" -f $SessionName, $GameExe, ($ArgList -join ' '))
+        $proc = Start-Process -FilePath $GameExe -ArgumentList $ArgList -WorkingDirectory (Split-Path -Parent $GameExe) -PassThru
+    } else {
+        Write-Host ("[{0}] Launching via REDprelauncher: {1} {2}" -f $SessionName, $PrelauncherExe, ($ArgList -join ' '))
+        $null = Start-Process -FilePath $PrelauncherExe -ArgumentList $ArgList -WorkingDirectory $GameFull -PassThru
+        $spawnDeadline = [DateTime]::UtcNow.AddSeconds(45)
+        while ([DateTime]::UtcNow -lt $spawnDeadline -and $null -eq $proc) {
+            $cands = @(Get-Process -Name 'Cyberpunk2077' -ErrorAction SilentlyContinue)
+            foreach ($cand in $cands) {
+                $ct = [CpGitlNativeV1]::TryGetProcessCreationTicks([int]$cand.Id)
+                if ($ct -le 0) {
+                    try { $ct = [int64]$cand.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+                }
+                if ($ct -ge $launchFileTimeMin) {
+                    $proc = $cand
+                    break
+                }
+            }
+            if ($null -eq $proc) { Start-Sleep -Milliseconds 250 }
+        }
+        if ($null -eq $proc) {
+            throw "Session '$SessionName': REDprelauncher.exe did not spawn Cyberpunk2077.exe within 45s."
+        }
+        Write-Host ("[{0}] Bound to Cyberpunk2077.exe child PID={1} at {2:F1}s" -f $SessionName, $proc.Id, $sw.Elapsed.TotalSeconds)
+    }
     $gamePid = [int]$proc.Id
     $startTicks = [int64]0
 
@@ -312,6 +344,7 @@ function Invoke-ContinuousSession {
     $continueLoadSec = -1.0
     $menuInputBlocked = $false
     $sawLoadingScreen = $false
+    $bootFramesCaptured = 0
     $loadBurstCaptured = 0
     $burstSpinnerMetrics = New-Object System.Collections.ArrayList
     $spinnerMinPx = 0
@@ -337,8 +370,9 @@ function Invoke-ContinuousSession {
         $probePng = Join-Path $OutDir ("{0}_probe.png" -f $SessionName)
         $menuCaptured = $false
         $menuSig = $null
+        $lastBootSnapSec = -10.0
 
-        # Step A: Wait for Main Menu (ZERO Space presses)
+        # Step A: Wait for Main Menu (ZERO Space presses) + capture periodic boot_*.png every ~4s
         while ($sw.Elapsed.TotalSeconds -lt $ColdBootTimeoutSec) {
             $proc.Refresh()
             if ($proc.HasExited) {
@@ -350,9 +384,15 @@ function Invoke-ContinuousSession {
                     $okProbe = Capture-CpGameWindowPng -Hwnd $hwnd -OutPath $probePng -MaxAttempts 2 -SleepMs 150
                     if ($okProbe) {
                         $sig = Get-CenterGridSignature -PngPath $probePng
+                        if (($sw.Elapsed.TotalSeconds - $lastBootSnapSec) -ge 4.0) {
+                            $bootFramesCaptured++
+                            $bootPng = Join-Path $OutDir ("boot_{0:D2}.png" -f $bootFramesCaptured)
+                            try { [System.IO.File]::Copy($probePng, $bootPng, $true) } catch {}
+                            $lastBootSnapSec = $sw.Elapsed.TotalSeconds
+                        }
                         if ($null -ne $sig -and $sig.Rendered) {
                             $coldBootSec = $sw.Elapsed.TotalSeconds
-                            Write-Host ("[{0}] Main Menu first rendered at {1:F1}s; settling {2}s (ZERO Space presses)..." -f $SessionName, $coldBootSec, $MainMenuSettleSec)
+                            Write-Host ("[{0}] Main Menu first rendered at {1:F1}s (boot_frames={2}); settling {3}s (ZERO Space presses)..." -f $SessionName, $coldBootSec, $bootFramesCaptured, $MainMenuSettleSec)
                         }
                     }
                 } elseif (($sw.Elapsed.TotalSeconds - $coldBootSec) -ge $MainMenuSettleSec) {
@@ -383,9 +423,12 @@ function Invoke-ContinuousSession {
         }
 
         if (-not $menuCaptured) {
-            throw ("Session '{0}': Timed out after {1}s waiting for Main Menu." -f $SessionName, $ColdBootTimeoutSec)
+            throw ("Session '{0}': Timed out after {1}s waiting for Main Menu (boot_frames={2})." -f $SessionName, $ColdBootTimeoutSec, $bootFramesCaptured)
         }
-        Write-Host ("[{0}] Captured Main Menu: {1} (cold_boot={2:F1}s)" -f $SessionName, $MenuPngPath, $coldBootSec)
+        Write-Host ("[{0}] Captured Main Menu: {1} (cold_boot={2:F1}s, boot_frames={3})" -f $SessionName, $MenuPngPath, $coldBootSec, $bootFramesCaptured)
+        if ($MaxColdBootSec -gt 0 -and $coldBootSec -gt $MaxColdBootSec) {
+            throw ("Session '{0}': Cold-boot SLA violated (cold_boot_s={1:F1}s > MaxColdBootSec={2}s; inspect boot_*.png in {3})." -f $SessionName, $coldBootSec, $MaxColdBootSec, $OutDir)
+        }
 
         # Step B: Trigger CONTINUE via direct mouse hover+click (ZERO Space presses)
         # Main Menu spawns with cursor centered and no item highlighted, so hover+click
@@ -679,9 +722,10 @@ function Invoke-ContinuousSession {
     }
 
     return [ordered]@{
-        SessionName       = $SessionName
-        ColdBootS         = [Math]::Round($coldBootSec, 1)
-        ContinueLoadS     = [Math]::Round($continueLoadSec, 1)
+        SessionName        = $SessionName
+        ColdBootS          = [Math]::Round($coldBootSec, 1)
+        BootFramesCaptured = $bootFramesCaptured
+        ContinueLoadS      = [Math]::Round($continueLoadSec, 1)
         MenuInputBlocked  = $menuInputBlocked
         SawLoadingScreen  = $sawLoadingScreen
         LoadBurstCaptured = $loadBurstCaptured
@@ -745,7 +789,7 @@ try {
     }
 
     $res = Invoke-ContinuousSession -SessionName 'with_skipstartscreen_modded' -ArgList @('--launcher-skip', '-skipStartScreen', '-modded') -MenuPngPath $menuPng -GameplayPngPath $gameplayPng -AllowBlockedInputFallback $false
-    Write-Output ("LIVE_VERIFY_OK latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} continue_load_s={4} saw_loading={5} load_burst={6}/10 spinner_min_px={7} spinner_max_px={8} spinner_mean_px={9} spinner_stddev={10} spinner_cv_pct={11} spinner_dropouts={12} out_dir={13} main_menu_png={14} gameplay_png={15} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $stashedCetMods.Count, $res.ColdBootS, $res.ContinueLoadS, $res.SawLoadingScreen, $res.LoadBurstCaptured, $res.SpinnerMinPx, $res.SpinnerMaxPx, $res.SpinnerMeanPx, $res.SpinnerStdDev, $res.SpinnerCvPct, $res.SpinnerDropouts, $OutDir, $menuPng, $gameplayPng)
+    Write-Output ("LIVE_VERIFY_OK latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} boot_frames={4} continue_load_s={5} saw_loading={6} load_burst={7}/10 spinner_min_px={8} spinner_max_px={9} spinner_mean_px={10} spinner_stddev={11} spinner_cv_pct={12} spinner_dropouts={13} out_dir={14} main_menu_png={15} gameplay_png={16} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $stashedCetMods.Count, $res.ColdBootS, $res.BootFramesCaptured, $res.ContinueLoadS, $res.SawLoadingScreen, $res.LoadBurstCaptured, $res.SpinnerMinPx, $res.SpinnerMaxPx, $res.SpinnerMeanPx, $res.SpinnerStdDev, $res.SpinnerCvPct, $res.SpinnerDropouts, $OutDir, $menuPng, $gameplayPng)
 } finally {
     if ($stashedCetMods.Count -gt 0 -and -not $NoRestoreDevCet) {
         foreach ($modName in $stashedCetMods) {

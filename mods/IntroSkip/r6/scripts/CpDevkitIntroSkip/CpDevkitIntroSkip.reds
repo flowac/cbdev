@@ -93,6 +93,25 @@ protected cb func OnTransitionFinishedPreGame(anim: ref<inkAnimProxy>) -> Bool {
 private let m_cpIntroSkipAnimSkipDispatched: Bool;
 
 @wrapMethod(InitialLoadingScreenLogicController)
+protected cb func OnInitialize() -> Bool {
+  let result: Bool = wrappedMethod();
+  if !this.m_cpIntroSkipAnimSkipDispatched {
+    this.m_cpIntroSkipAnimSkipDispatched = true;
+    this.OnAnimReadyForLoadingSkip();
+  }
+  return result;
+}
+
+@wrapMethod(InitialLoadingScreenLogicController)
+protected func SetLoadProgress(progress: Float) -> Void {
+  wrappedMethod(progress);
+  if !this.m_cpIntroSkipAnimSkipDispatched && progress >= 0.99 {
+    this.m_cpIntroSkipAnimSkipDispatched = true;
+    this.OnAnimReadyForLoadingSkip();
+  }
+}
+
+@wrapMethod(InitialLoadingScreenLogicController)
 protected cb func OnAnimReadyForLoadingSkipEvent() -> Bool {
   if this.m_cpIntroSkipAnimSkipDispatched {
     return true;

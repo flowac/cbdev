@@ -4,13 +4,16 @@
 
 .DESCRIPTION
     Extracts vanilla base\movies\tutorials\720x405\dummy_720x405.bk2 from
-    <GameDir>\archive\pc\content\basegame_5_video.archive via WolvenKit.CLI.exe,
+    <GameDir>\archive\pc\content\basegame_5_video.archive and
+    base\gameplay\gui\fullscreen\splash_screen_loading\splash_screen_loading_animations.inkanim
+    from <GameDir>\archive\pc\content\basegame_1_engine.archive via WolvenKit.CLI.exe,
     validates its KB2j header, deterministically slices a 364-byte 1-frame silent KB2j payload,
     stages all 29 strictly one-shot boot intro depot paths (explicitly preserving menu alpha/solid
     videos, splash_logo.bk2, standard_loading_screen.bk2, and loading_screen_03..13*.bk2 so
-    looping loading screens never flicker), packs CpDevkit_IntroSkip.archive, verifies all 29
-    paths via archiveinfo -l, and round-trip unbundles sampled entries to assert bit-for-bit
-    SHA-256 parity with the 364-byte payload.
+    looping loading screens never flicker), collapses the cold-boot splash/Stan intro animation
+    timelines in splash_screen_loading_animations.inkanim (~81s -> 0.05s, stripping bumper/intro
+    audio events and Stan subtitle opacity), packs CpDevkit_IntroSkip.archive, verifies all 30
+    paths via archiveinfo -l, and round-trip unbundles + validates SHA-256 and CR2W JSON parity.
 #>
 
 [CmdletBinding()]
@@ -46,6 +49,17 @@ $GameDir = [System.IO.Path]::GetFullPath($GameDir).TrimEnd('\', '/')
 $BaseVideoArchive = Join-Path $GameDir 'archive\pc\content\basegame_5_video.archive'
 if (-not [System.IO.File]::Exists($BaseVideoArchive)) {
     throw "Missing vanilla archive: $BaseVideoArchive"
+}
+$BaseEngineArchive = Join-Path $GameDir 'archive\pc\content\basegame_1_engine.archive'
+if (-not [System.IO.File]::Exists($BaseEngineArchive)) {
+    throw "Missing vanilla archive: $BaseEngineArchive"
+}
+
+if ([string]::IsNullOrWhiteSpace($env:DOTNET_ROOT)) {
+    $dotnetCand = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet'
+    if ([System.IO.Directory]::Exists($dotnetCand)) {
+        $env:DOTNET_ROOT = $dotnetCand
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($WkitCli)) {
@@ -219,20 +233,31 @@ if ($OverridePaths.Count -ne 29) {
     throw "Internal error: expected 29 override paths, got $($OverridePaths.Count)."
 }
 
+$SplashAnimRelPath = 'base\gameplay\gui\fullscreen\splash_screen_loading\splash_screen_loading_animations.inkanim'
+
 $TempRoot = Join-Path $env:TEMP ("cpdevkit_introskip_{0}_{1}" -f $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
 $ExtractDir = Join-Path $TempRoot 'extract'
+$SplashExtractDir = Join-Path $TempRoot 'extract_splash'
+$SplashJsonDir = Join-Path $TempRoot 'splash_json'
+$SplashBuildDir = Join-Path $TempRoot 'splash_build'
 $StageArchiveDir = Join-Path (Join-Path $TempRoot 'stage') $ArchiveBaseName
 $PackOutDir = Join-Path $TempRoot 'pack_out'
 $VerifyDir = Join-Path $TempRoot 'verify_unbundle'
+$VerifyJsonDir = Join-Path $TempRoot 'verify_json'
 
 try {
     [System.IO.Directory]::CreateDirectory($ExtractDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($SplashExtractDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($SplashJsonDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($SplashBuildDir) | Out-Null
     [System.IO.Directory]::CreateDirectory($StageArchiveDir) | Out-Null
     [System.IO.Directory]::CreateDirectory($PackOutDir) | Out-Null
     [System.IO.Directory]::CreateDirectory($VerifyDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($VerifyJsonDir) | Out-Null
 
-    Write-Host "[1/5] Extracting vanilla dummy_720x405.bk2 from basegame_5_video.archive..."
+    Write-Host "[1/5] Extracting vanilla dummy_720x405.bk2 and splash_screen_loading_animations.inkanim..."
     $null = Invoke-WkitCli -Arguments @('unbundle', $BaseVideoArchive, '-o', $ExtractDir, '-w', '*dummy_720x405.bk2', '-v', 'Quiet')
+    $null = Invoke-WkitCli -Arguments @('unbundle', $BaseEngineArchive, '-o', $SplashExtractDir, '-w', '*splash_screen_loading_animations.inkanim', '-v', 'Quiet')
 
     $dummyPath = Join-Path $ExtractDir 'base\movies\tutorials\720x405\dummy_720x405.bk2'
     if (-not [System.IO.File]::Exists($dummyPath)) {
@@ -243,13 +268,71 @@ try {
         $dummyPath = $found[0].FullName
     }
 
-    Write-Host "[2/5] Slicing deterministic 364-byte 1-frame KB2j payload..."
+    $vanillaSplashAnim = Join-Path $SplashExtractDir $SplashAnimRelPath
+    if (-not [System.IO.File]::Exists($vanillaSplashAnim)) {
+        $foundAnim = @(Get-ChildItem -LiteralPath $SplashExtractDir -Recurse -Filter 'splash_screen_loading_animations.inkanim' -File -ErrorAction SilentlyContinue)
+        if ($foundAnim.Count -eq 0) {
+            throw "Failed to extract splash_screen_loading_animations.inkanim from $BaseEngineArchive."
+        }
+        $vanillaSplashAnim = $foundAnim[0].FullName
+    }
+
+    Write-Host "[2/5] Slicing deterministic 364-byte 1-frame KB2j payload and patching splash_screen_loading_animations.inkanim..."
     $sourceBytes = [System.IO.File]::ReadAllBytes($dummyPath)
     $payloadBytes = Build-OneFrameKb2jPayload -SourceBytes $sourceBytes
     $payloadSha256 = Get-BytesSha256Hex -Data $payloadBytes
     Write-Host ("      Payload: {0} bytes, SHA-256={1}" -f $payloadBytes.Length, $payloadSha256)
 
-    Write-Host "[3/5] Staging 29 one-shot boot video override depot paths..."
+    $null = Invoke-WkitCli -Arguments @('cr2w', '-s', $vanillaSplashAnim, '-o', $SplashJsonDir, '-v', 'Quiet')
+    $splashJsonPath = Join-Path $SplashJsonDir 'splash_screen_loading_animations.inkanim.json'
+    if (-not [System.IO.File]::Exists($splashJsonPath)) {
+        throw "WolvenKit.CLI cr2w -s did not produce $splashJsonPath."
+    }
+    $splashObj = Get-Content -LiteralPath $splashJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $patchedSeqCount = 0
+    foreach ($seq in @($splashObj.Data.RootChunk.sequences)) {
+        $seqName = [string]$seq.Data.name.'$value'
+        $patchedSeqCount++
+        foreach ($def in @($seq.Data.definitions)) {
+            # Strip cold-boot bumper/intro audio trigger events
+            $def.Data.events = @()
+            foreach ($interp in @($def.Data.interpolators)) {
+                $iType = [string]$interp.Data.'$type'
+                $interp.Data.startDelay = 0.0
+                if ($iType -eq 'inkanimVideoInterpolator') {
+                    $interp.Data.duration = 0.05
+                    $interp.Data.synchronizeToAudio = 0
+                    if ($null -ne $interp.Data.audioEvent) {
+                        $interp.Data.audioEvent.'$value' = 'None'
+                    }
+                } elseif ($seqName -eq 'game_intro') {
+                    # Collapse Stan subtitle opacity and duration to zero/0.01s
+                    $interp.Data.duration = 0.01
+                    if ($iType -eq 'inkanimTransparencyInterpolator') {
+                        $interp.Data.startValue = 0.0
+                        $interp.Data.endValue = 0.0
+                    }
+                } else {
+                    $interp.Data.duration = 0.05
+                }
+            }
+        }
+    }
+    if ($patchedSeqCount -lt 4) {
+        throw "Unexpected sequence count ($patchedSeqCount) in splash_screen_loading_animations.inkanim."
+    }
+    $patchedJsonPath = Join-Path $SplashJsonDir 'splash_screen_loading_animations.inkanim.json'
+    $patchedJsonText = $splashObj | ConvertTo-Json -Depth 32
+    [System.IO.File]::WriteAllText($patchedJsonPath, $patchedJsonText, (New-Object System.Text.UTF8Encoding($false)))
+    $null = Invoke-WkitCli -Arguments @('cr2w', '-d', $patchedJsonPath, '-o', $SplashBuildDir, '-v', 'Quiet')
+    $builtSplashAnim = Join-Path $SplashBuildDir 'splash_screen_loading_animations.inkanim'
+    if (-not [System.IO.File]::Exists($builtSplashAnim)) {
+        throw "WolvenKit.CLI cr2w -d did not produce $builtSplashAnim."
+    }
+    $splashAnimSha256 = Get-FileSha256Hex -Path $builtSplashAnim
+    Write-Host ("      SplashAnim: {0} sequences collapsed, {1} bytes, SHA-256={2}" -f $patchedSeqCount, (New-Object System.IO.FileInfo($builtSplashAnim)).Length, $splashAnimSha256)
+
+    Write-Host "[3/5] Staging 29 one-shot boot video overrides + patched splash_screen_loading_animations.inkanim..."
     foreach ($relPath in $OverridePaths) {
         $dstPath = Join-Path $StageArchiveDir $relPath
         $dstParent = Split-Path -Parent $dstPath
@@ -258,6 +341,12 @@ try {
         }
         [System.IO.File]::WriteAllBytes($dstPath, $payloadBytes)
     }
+    $dstSplashAnim = Join-Path $StageArchiveDir $SplashAnimRelPath
+    $dstSplashParent = Split-Path -Parent $dstSplashAnim
+    if (-not [System.IO.Directory]::Exists($dstSplashParent)) {
+        [System.IO.Directory]::CreateDirectory($dstSplashParent) | Out-Null
+    }
+    [System.IO.File]::Copy($builtSplashAnim, $dstSplashAnim, $true)
 
     Write-Host "[4/5] Packing $ArchiveBaseName.archive via WolvenKit.CLI..."
     $null = Invoke-WkitCli -Arguments @('pack', $StageArchiveDir, '-o', $PackOutDir, '-v', 'Quiet')
@@ -267,19 +356,20 @@ try {
         throw "WolvenKit.CLI pack did not produce expected archive: $builtArchive"
     }
 
-    Write-Host "[5/5] Verifying archive listing (29 exact paths) and round-trip SHA-256 parity..."
+    Write-Host "[5/5] Verifying archive listing (30 exact paths) and round-trip SHA-256 + CR2W JSON parity..."
     $infoLines = Invoke-WkitCli -Arguments @('archiveinfo', $builtArchive, '-l', '-v', 'Normal')
     $listedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($line in $infoLines) {
         $trimmed = $line.Trim()
-        if ($trimmed -match '(base[\\/]movies[\\/][^\s]+\.bk2)') {
+        if ($trimmed -match '(base[\\/][^\s]+\.(?:bk2|inkanim))') {
             $normPath = $Matches[1].Replace('/', '\')
             $null = $listedSet.Add($normPath)
         }
     }
 
+    $expectedAll = @($OverridePaths) + @($SplashAnimRelPath)
     $missing = New-Object System.Collections.Generic.List[string]
-    foreach ($expected in $OverridePaths) {
+    foreach ($expected in $expectedAll) {
         if (-not $listedSet.Contains($expected)) {
             $missing.Add($expected) | Out-Null
         }
@@ -287,11 +377,11 @@ try {
     if ($missing.Count -gt 0) {
         throw ("Archive missing {0} expected path(s): {1}" -f $missing.Count, ($missing -join ', '))
     }
-    if ($listedSet.Count -ne 29) {
-        throw "Archive contains $($listedSet.Count) .bk2 paths (expected exactly 29)."
+    if ($listedSet.Count -ne 30) {
+        throw "Archive contains $($listedSet.Count) paths (expected exactly 30)."
     }
 
-    # Round-trip unbundle all entries and assert bit-for-bit SHA-256 parity on sampled entries (every group)
+    # Round-trip unbundle all entries and assert bit-for-bit SHA-256 parity on sampled .bk2 entries + CR2W JSON check on .inkanim
     $null = Invoke-WkitCli -Arguments @('unbundle', $builtArchive, '-o', $VerifyDir, '-v', 'Quiet')
     $samplePaths = @(
         'base\movies\fullscreen\common\cyberpunk2077_game_intro_wb.bk2',
@@ -316,6 +406,34 @@ try {
         }
     }
 
+    $unbundledSplashAnim = Join-Path $VerifyDir $SplashAnimRelPath
+    if (-not [System.IO.File]::Exists($unbundledSplashAnim)) {
+        throw "Round-trip unbundle missing $SplashAnimRelPath"
+    }
+    $unbSplashSha = Get-FileSha256Hex -Path $unbundledSplashAnim
+    if (-not $unbSplashSha.Equals($splashAnimSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Round-trip SHA-256 mismatch for $SplashAnimRelPath"
+    }
+    $null = Invoke-WkitCli -Arguments @('cr2w', '-s', $unbundledSplashAnim, '-o', $VerifyJsonDir, '-v', 'Quiet')
+    $verifySplashJson = Join-Path $VerifyJsonDir 'splash_screen_loading_animations.inkanim.json'
+    $verifyObj = Get-Content -LiteralPath $verifySplashJson -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($seq in @($verifyObj.Data.RootChunk.sequences)) {
+        foreach ($def in @($seq.Data.definitions)) {
+            if (@($def.Data.events).Count -ne 0) {
+                throw "Round-trip check failed: sequence $($seq.Data.name.'$value') still has events."
+            }
+            foreach ($interp in @($def.Data.interpolators)) {
+                $endT = [double]$interp.Data.startDelay + [double]$interp.Data.duration
+                if ($endT -gt 0.11) {
+                    throw ("Round-trip check failed: sequence {0} has interpolator ending at {1:F3}s (> 0.11s)." -f $seq.Data.name.'$value', $endT)
+                }
+                if ([string]$interp.Data.'$type' -eq 'inkanimVideoInterpolator' -and [string]$interp.Data.audioEvent.'$value' -ne 'None') {
+                    throw "Round-trip check failed: video interpolator still has audioEvent=$($interp.Data.audioEvent.'$value')."
+                }
+            }
+        }
+    }
+
     if (-not [System.IO.Directory]::Exists($OutputDir)) {
         [System.IO.Directory]::CreateDirectory($OutputDir) | Out-Null
     }
@@ -335,7 +453,7 @@ try {
 
     $archiveSha256 = Get-FileSha256Hex -Path $OutputArchive
     $archiveLen = (New-Object System.IO.FileInfo($OutputArchive)).Length
-    Write-Output ("BUILD_OK archive={0} bytes={1} paths=29 payload_sha256={2} archive_sha256={3}" -f $OutputArchive, $archiveLen, $payloadSha256, $archiveSha256)
+    Write-Output ("BUILD_OK archive={0} bytes={1} paths=30 payload_sha256={2} splash_anim_sha256={3} archive_sha256={4}" -f $OutputArchive, $archiveLen, $payloadSha256, $splashAnimSha256, $archiveSha256)
     exit 0
 } finally {
     if ([System.IO.Directory]::Exists($TempRoot)) {
