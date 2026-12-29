@@ -22,15 +22,15 @@ Every worker is pinned to the **exact user-specified model & effort ID** via `sw
 
 | Stage | Roster Name | Exact `swarm` `model` ID | Display Name | Workspace | Role Spec (`~/.gemini/config/agents/`) | Hard Constraints |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Ingest** | `ingest` *(or `ingest-1..k`)* | `gemini-helium-high` | Gemini Helium (High) | `inherit` | `~/.gemini/config/agents/ingest.md` | **Read-only**; `read_file` >= 400 lines/call; output <= 200 lines; shard via `tasks` when parallelizing directions. |
+| **1. Ingest** | `ingest` *(or `ingest-1..k`)* | `gemini-helium-high` | Gemini Helium (High) | `inherit` | `~/.gemini/config/agents/ingest.md` | **Read-only**; `read_file` >= 400 lines/call; traces all callers/mutators; output <= 200 lines; shard via `tasks` when parallelizing directions. |
 | **2. Plan** | `plan` | `gemini-4-neon-high` | Gemini 4 Neon (High) | `inherit` | `~/.gemini/config/agents/plan.md` | **Read-only**; concise in prose, imaginative in design (no premature artificial rules/limits); pragmatic TDD where it matters; reworks plan after `@red-team` (`3 -> 2`) only when Stage 3 is invoked. |
 | **3. Red-Team** *(Initial Build / Complete Rebuild ONLY)* | `red-team` | `claude-opus-5-5-medium` | Claude Opus 5.5 (Medium) | `inherit` | `~/.gemini/config/agents/red-team.md` | **DEFAULT = SKIP**. Invoked **ONLY** on an initial 0-to-1 greenfield build or an explicit complete from-scratch rebuild (never on features, refactors, or fixes in an existing codebase). Read-only; <= 20 calls; <= 100 lines; at most ONCE. |
-| **4. Author** | `author` | `gemini-4-neon-medium` | Gemini 4 Neon (Medium) | `inherit` *(or `share` if parallel authors)* | `~/.gemini/config/agents/author.md` | Implements with pragmatic TDD where it matters (no unnecessary boilerplate tests) and creative/engineering latitude; loops directly on the board with `@verify` (`4 <-> 5`) until `PASS`, then tags `@coordinator` to finish. |
-| **5. Verify** | `verify` | `gemini-helium-medium` | Gemini Helium (Medium) | `inherit` | `~/.gemini/config/agents/verify.md` | Compiles & runs tests via `run_command` **only** (never edits files); replies `< 100` lines to `@author`. |
-| *(Monitor)* | `monitor` | `gemini-helium-low` | Gemini Helium (Low) | `inherit` | Built-in `swarm_monitor` skill | Added once when creating the swarm (if `swarm_monitor` skill is available) to detect stalls; goes dormant on `[done]`. |
+| **4. Author** | `author` | `gemini-4-neon-high` | Gemini 4 Neon (High) | `inherit` *(or `share` if parallel authors)* | `~/.gemini/config/agents/author.md` | Implements with pragmatic TDD where it matters, zero test-side cheats, and in-session parameter sweeps for empirical tuning; loops directly on the board with `@verify` (`4 <-> 5`) until `PASS`, then tags `@coordinator` to finish. |
+| **5. Verify** | `verify` | `gemini-helium-high` | Gemini Helium (High) | `inherit` | `~/.gemini/config/agents/verify.md` | Compiles & runs tests via `run_command` **only** (never edits files), audits test-diff integrity & adversarial visual QA, and replies `< 100` lines to `@author`. |
+| *(Monitor)* | `monitor` | `gemini-helium-low` | Gemini Helium (Low) | `inherit` | Built-in `swarm_monitor` skill | Added once when creating the swarm (if `swarm_monitor` skill is available) to detect real stalls without interrupting active background tasks; goes dormant on `[done]`. |
 
 > **Why Exact `model` Pinning Is Passed to `swarm{action: "add"}`**:
-> The user has explicitly mandated these exact per-stage model pins (`gemini-helium-high`, `gemini-4-neon-high`, `claude-opus-5-5-medium`, `gemini-4-neon-medium`, `gemini-helium-medium`). Always pass the exact `model` string from the table above when adding each stage worker.
+> The user has explicitly mandated these exact per-stage model pins (`gemini-helium-high`, `gemini-4-neon-high`, `claude-opus-5-5-medium`, `gemini-4-neon-high`, `gemini-helium-high`). Always pass the exact `model` string from the table above when adding each stage worker.
 > **Portable Role Spec Paths**: Resolve `<home>` from your system prompt's `App Data Directory` (`<home>/.gemini/antigravity`) or the `pi` skill path (`<home>/.gemini/config/skills/pi/SKILL.md`), and pass the resolved absolute path (`<home>/.gemini/config/agents/<role>.md`) in each worker's `brief` so `read_file` works on any machine/OS.
 > **No Review Stage**: There is no Stage 6 `review` worker—pipeline execution finishes as soon as Stage 4 (`author`) and Stage 5 (`verify`) achieve `Status: PASS`.
 
@@ -45,10 +45,10 @@ Every worker is pinned to the **exact user-specified model & effort ID** via `sw
 stateDiagram-v2
     [*] --> Stage1_Ingest: Coordinator adds/wakes @ingest (gemini-helium-high)
     Stage1_Ingest --> Stage2_Plan: @coordinator wakes @plan (gemini-4-neon-high) citing #seq
-    Stage2_Plan --> Stage4_Author: DEFAULT (existing codebase: features, refactors, fixes) -> skip @red-team, wake @author (gemini-4-neon-medium) + @verify
+    Stage2_Plan --> Stage4_Author: DEFAULT (existing codebase: features, refactors, fixes) -> skip @red-team, wake @author (gemini-4-neon-high) + @verify
     Stage2_Plan --> Stage3_RedTeam: Initial 0-to-1 build OR complete from-scratch rebuild ONLY -> wakes @red-team (claude-opus-5-5-medium)
     Stage3_RedTeam --> Stage2_Plan: @red-team tags @plan directly with <=100-line critique
-    Stage4_Author --> Stage5_Verify: @author tags @verify (gemini-helium-medium)
+    Stage4_Author --> Stage5_Verify: @author tags @verify (gemini-helium-high)
     Stage5_Verify --> Stage4_Author: @verify tags @author (<100 lines, unlimited loops)
     Stage4_Author --> [*]: On Status PASS, @author tags @coordinator -> [done]
 ```
@@ -74,8 +74,8 @@ stateDiagram-v2
 5. **Quota Fallback**:
    - If a worker's model hits quota exhaustion (`swarm{action: "models"}` shows `0%` or `RESOURCE_EXHAUSTED`), tell the user which model ran out and ask before switching or use `swarm{action: "model", name: "<worker>", model: "..."}` per user preference—never `kill` and re-`add`.
 6. **Pass Relevant Guardrails & Domain Skills in Every Worker Brief (`ingest`, `plan`, AND `author`)**:
-   - Fresh workers start with zero memory of files you read. Whenever the workspace has guardrail docs or domain skills relevant to the task (e.g., workspace `AGENTS.md`, `../cp-devkit/docs/REDENGINE_251_QUIRKS.md`, `../cp-devkit/docs/VEHICLE_251_QUIRKS.md`, `../cp-devkit/docs/TIMESHARE_ARCHITECTURE.md`, `<home>/.gemini/config/skills/cp2077-blender-car/SKILL.md`, or `<home>/.gemini/config/skills/cp2077-blender-char/SKILL.md`), explicitly list those paths in **all three** of Stage 1 (`ingest`), Stage 2 (`plan`), and Stage 4 (`author`) briefs (never pass a domain skill only to `author` while omitting it from `ingest` and `plan`) and instruct them to read the applicable sections **before** designing or editing.
-   - For heavy live-game or multi-bug test loops, instruct `@plan`/`@author`/`@verify` to debug with focused single-feature probe scenarios first and reserve monolithic multi-feature E2E suites for final sign-off.
+   - Fresh workers start with zero memory of files you read. Whenever the workspace has guardrail playbooks or domain skills relevant to the task (e.g., workspace `AGENTS.md`, `docs/` architecture/quirks references, sibling shared devkit docs, or domain `<home>/.gemini/config/skills/<skill>/SKILL.md` files), explicitly list those paths in **all three** of Stage 1 (`ingest`), Stage 2 (`plan`), and Stage 4 (`author`) briefs (never pass a domain skill only to `author` while omitting it from `ingest` and `plan`) and instruct them to read the applicable sections **before** designing or editing.
+   - For heavy live-runtime, 3D visual, or multi-bug test loops, instruct `@plan`/`@author`/`@verify` to debug with focused single-feature probe scenarios (using single-session multi-parameter sweeps when calibrating empirical constants), enforce zero-sycophancy visual & test-diff QA, and reserve monolithic multi-feature E2E suites for final sign-off.
 
 ---
 
@@ -94,7 +94,7 @@ stateDiagram-v2
          "name": "ingest",
          "model": "gemini-helium-high",
          "workspace": "inherit",
-         "brief": "You are Stage 1 (ingest). First read <home>/.gemini/config/agents/ingest.md and any relevant guardrail/skill docs (<doc_and_skill_paths>), and strictly follow all rules (READ-ONLY—never edit files or run mutating commands; read >= 400 lines per read_file call; output <= 200 lines). Research the following for user task '<task>': <direction>. Post your structured <=200-line findings to the board tagging @coordinator."
+         "brief": "You are Stage 1 (ingest). First read <home>/.gemini/config/agents/ingest.md and any relevant guardrail/skill docs (<doc_and_skill_paths>), and strictly follow all rules (READ-ONLY—never edit files or run mutating commands; read >= 400 lines per read_file call; trace all callers/mutators of touched state; output <= 200 lines). Research the following for user task '<task>': <direction>. Post your structured <=200-line findings to the board tagging @coordinator."
        }
        ```
      - Multiple parallel directions ($k > 1$): pass `tasks: ["Direction 1: ...", "Direction 2: ..."]` on the single `add` call (spawning `ingest-1`..`ingest-k` in parallel, all pinned to `"gemini-helium-high"`).
@@ -104,12 +104,12 @@ stateDiagram-v2
        "action": "add",
        "name": "monitor",
        "model": "gemini-helium-low",
-       "brief": "You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."
+       "brief": "You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a real stall—do not re-ping a worker that has reported an active long-running background build/test task unless it goes silent past its expected timeout."
      }
      ```
    - Output a brief status note to the user including the Swarm board link returned by `add` on its own line, and **end your turn** (so `ingest` runs and wakes you).
 4. **If the swarm already exists**:
-   - First `swarm{action: "kill"}` any surviving stateless workers (`ingest*`, `verify`, `monitor`, `red-team`) from a prior completed task (and `plan`/`author` too if switching to a distinct new feature or if heavily bloated), then spawn fresh `ingest` (and `monitor` if `swarm_monitor` is available) via `swarm{action: "add"}` so Stage 1 starts with a clean 0-token context, and call `swarm_wait{since: <last_seen_seq>}`.
+   - First `swarm{action: "kill"}` any surviving stateless workers (`ingest*`, `verify`, `monitor`, `red-team`) from a prior completed task (and `plan`/`author` too if switching to a distinct new feature, after global rule/skill updates, or if heavily bloated), then spawn fresh `ingest` (and `monitor` if `swarm_monitor` is available) via `swarm{action: "add"}` so Stage 1 starts with a clean 0-token context, and call `swarm_wait{since: <last_seen_seq>}`.
 
 ---
 
@@ -128,7 +128,7 @@ stateDiagram-v2
    - `model`: `"gemini-4-neon-high"`
    - `workspace`: `"inherit"`
    - `brief` / message:
-     *"You are Stage 2 (plan). Read `<home>/.gemini/config/agents/plan.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`), and follow their rules (READ-ONLY—never edit files). User request: `<user_request>`. Read the Stage 1 ingest findings in `#<seq_list>` and produce a concise, high-signal implementation plan: be concise in prose, give good ideas room to breathe on architecture/UX/craft, avoid premature artificial rules or arbitrary limits, and specify TDD tests only where they genuinely matter (focused single-feature probes for live inner loops, full E2E only for final sign-off). Post the plan on the board tagging `@coordinator`."*
+     *"You are Stage 2 (plan). Read `<home>/.gemini/config/agents/plan.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`), and follow their rules (READ-ONLY—never edit files). User request: `<user_request>`. Read the Stage 1 ingest findings in `#<seq_list>` and produce a concise, high-signal implementation plan: be concise in prose, give good ideas room to breathe on architecture/UX/craft, avoid premature artificial rules or arbitrary limits, and specify TDD tests only where they genuinely matter (focused single-feature probes and single-session parameter sweeps for live inner loops, full E2E only for final sign-off). Post the plan on the board tagging `@coordinator`."*
 4. Call `swarm_wait{since: <last_seen_seq>}`.
 
 ---
@@ -148,21 +148,21 @@ stateDiagram-v2
 
 ---
 
-### Stage 4 & Stage 5: Peer-to-Peer TDD Authoring, Verification & Completion (`author` on `gemini-4-neon-medium` <-> `verify` on `gemini-helium-medium`)
+### Stage 4 & Stage 5: Peer-to-Peer TDD Authoring, Verification & Completion (`author` on `gemini-4-neon-high` <-> `verify` on `gemini-helium-high`)
 1. Take `#<final_plan_seq>` from `@plan` (either the Stage 2 plan directly when Stage 3 was skipped by default, or the reworked Stage 2 plan after Stage 3 on an initial build / complete rebuild).
 2. Ensure `verify` is on the roster first:
    - If `verify` is not in `status`, call `swarm{action: "add"}`:
      - `name`: `"verify"`
-     - `model`: `"gemini-helium-medium"`
+     - `model`: `"gemini-helium-high"`
      - `workspace`: `"inherit"`
-     - `brief`: *"You are Stage 5 (verify). Read `<home>/.gemini/config/agents/verify.md` and strictly obey its rules: NEVER edit, write, or delete source/test files; only execute requested compiler/linter/test commands via `run_command` and report results in `< 100` lines. Do NOT tag anyone yet—park and wait until `@author` tags `@verify` with commands to run."*
+     - `brief`: *"You are Stage 5 (verify). Read `<home>/.gemini/config/agents/verify.md` and strictly obey its rules: NEVER edit, write, or delete source/test files; execute requested compiler/linter/test commands via `run_command`, audit test-file `git diff` against test-side cheats, apply zero-sycophancy adversarial visual QA to any rendered/captured images, and report results in `< 100` lines. Do NOT tag anyone yet—park and wait until `@author` tags `@verify` with commands to run."*
 3. Dispatch Stage 4 to `author`:
    - If `author` is not in `status`, call `swarm{action: "add"}` (otherwise wake `@author` via `post_message`):
      - `name`: `"author"`
-     - `model`: `"gemini-4-neon-medium"`
+     - `model`: `"gemini-4-neon-high"`
      - `workspace`: `"inherit"`
      - `brief` / message:
-       *"You are Stage 4 (author). Read `<home>/.gemini/config/agents/author.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`) before editing, then implement the plan in `#<final_plan_seq>` using pragmatic TDD where it matters (write/update tests first for core logic/state/contracts/regressions—do not blindly create unnecessary boilerplate tests) and good engineering/design judgment where details are left open. Do NOT run heavy test loops yourself—instead, tag `@verify` on the board with the exact build/test commands to execute (use focused single-feature probes during inner debug loops and reserve monolithic multi-feature E2E suites for final sign-off; do NOT write an @-mention of coordinator during `author <-> verify` iterations). Iterate with `@verify` unlimited times until `@verify` posts `Status: PASS`, then post your implementation summary, list of changed files, and the passing `#<verify_seq>` tagging `@` + `coordinator`."*
+       *"You are Stage 4 (author). Read `<home>/.gemini/config/agents/author.md` and any relevant guardrail/skill docs (`<doc_and_skill_paths>`) before editing, then implement the plan in `#<final_plan_seq>` using pragmatic TDD where it matters (never patch/cheat in test harnesses to mask broken production behavior) and strong engineering/design craft. Do NOT run heavy test loops yourself—instead, tag `@verify` on the board with the exact build/test commands to execute (use focused single-feature probes and single-session parameter sweeps during inner debug loops, triage crash dumps immediately on any native crash, and reserve monolithic E2E suites for final sign-off; do NOT write an @-mention of coordinator during `author <-> verify` iterations). Iterate with `@verify` unlimited times until `@verify` posts `Status: PASS`, then post your implementation summary, list of changed files, and the passing `#<verify_seq>` tagging `@` + `coordinator`."*
 4. Call `swarm_wait{since: <last_seen_seq>}` while `@author` and `@verify` complete their peer-to-peer TDD loop.
 5. **Pipeline Completion (No Stage 6 Review)**:
    - When `@author` wakes you after `@verify` confirms `Status: PASS` (`#<author_seq>`, `#<verify_seq>`):
