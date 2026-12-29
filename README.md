@@ -30,7 +30,7 @@ Single source of truth for portable Antigravity customizations (`skills/`, `agen
 # Back up existing config folders and install per-item junctions
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_config_links.ps1 -Install
 
-# Verify all 8 junctions, all 18 managed files, and 2076-chars SKILL.md parity
+# Verify all 8 junctions, all 18+ managed files, 2076-chars SKILL.md parity, ../Pipe-master 2-way parity, and /pi generic-boundary scan
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_config_links.ps1 -VerifyOnly
 
 # Roll back junctions and restore pre-junction backup
