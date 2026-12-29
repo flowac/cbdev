@@ -1186,24 +1186,46 @@ function Sync-CpExclusiveCetHarness {
     if (-not [System.IO.Directory]::Exists($dstDir)) {
         [System.IO.Directory]::CreateDirectory($dstDir) | Out-Null
     }
-    foreach ($luaName in @('init.lua', 'scenarios.lua')) {
-        $srcFile = Join-Path $srcNorm $luaName
-        if ([System.IO.File]::Exists($srcFile)) {
-            $dstFile = Join-Path $dstDir $luaName
-            $tmpFile = "{0}.tmp.{1}.{2}" -f $dstFile, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
-            [System.IO.File]::Copy($srcFile, $tmpFile, $true)
-            try {
-                if ([System.IO.File]::Exists($dstFile)) {
-                    [System.IO.File]::Replace($tmpFile, $dstFile, [NullString]::Value)
-                } else {
-                    [System.IO.File]::Move($tmpFile, $dstFile)
-                }
-            } finally {
-                if ([System.IO.File]::Exists($tmpFile)) {
-                    try { [System.IO.File]::Delete($tmpFile) } catch {}
-                }
+    $expectedLuaSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $srcLuaFiles = @(Get-ChildItem -LiteralPath $srcNorm -Filter '*.lua' -File -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName)
+    foreach ($srcLua in $srcLuaFiles) {
+        $relPath = $srcLua.FullName.Substring($srcNorm.Length + 1)
+        $dstFile = Join-Path $dstDir $relPath
+        $dstParentDir = [System.IO.Path]::GetDirectoryName($dstFile)
+        if (-not [string]::IsNullOrWhiteSpace($dstParentDir) -and (-not [System.IO.Directory]::Exists($dstParentDir))) {
+            [System.IO.Directory]::CreateDirectory($dstParentDir) | Out-Null
+        }
+        $tmpFile = "{0}.tmp.{1}.{2}" -f $dstFile, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        [System.IO.File]::Copy($srcLua.FullName, $tmpFile, $true)
+        try {
+            if ([System.IO.File]::Exists($dstFile)) {
+                [System.IO.File]::Replace($tmpFile, $dstFile, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($tmpFile, $dstFile)
+            }
+        } finally {
+            if ([System.IO.File]::Exists($tmpFile)) {
+                try { [System.IO.File]::Delete($tmpFile) } catch {}
             }
         }
+        [void]$expectedLuaSet.Add([System.IO.Path]::GetFullPath($dstFile))
+    }
+    # Prune stale .lua files under $dstDir not present in $srcNorm (preserve CET runtime files like db.sqlite3, *.log, config.json, live_debug.txt)
+    foreach ($dstLua in @(Get-ChildItem -LiteralPath $dstDir -Filter '*.lua' -File -Recurse -ErrorAction SilentlyContinue)) {
+        $dstLuaFull = [System.IO.Path]::GetFullPath($dstLua.FullName)
+        if (-not $expectedLuaSet.Contains($dstLuaFull)) {
+            $null = Remove-CpFileWithRetry -Path $dstLuaFull
+        }
+    }
+    # Prune empty subdirectories under $dstDir (deepest first, never touching $dstDir itself)
+    $dstSubDirs = @(Get-ChildItem -LiteralPath $dstDir -Directory -Recurse -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($subDir in $dstSubDirs) {
+        try {
+            $entries = @(Get-ChildItem -LiteralPath $subDir.FullName -Force -ErrorAction SilentlyContinue)
+            if ($entries.Count -eq 0) {
+                [System.IO.Directory]::Delete($subDir.FullName, $false)
+            }
+        } catch {}
     }
     foreach ($rpcName in @('gitl_cmd.json', 'gitl_result.json', 'gitl_ready.json', 'gitl_req.json', 'gitl_res.json', 'gitl_screenshot_req.json', 'gitl_screenshot_ack.json', 'gitl_input_req.json', 'gitl_input_ack.json')) {
         $rpcPath = Join-Path $dstDir $rpcName

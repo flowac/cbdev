@@ -666,20 +666,30 @@ if ($voicePackArchives.Count -gt 1) {
 }
 
 $cetFilesToCopy = New-Object System.Collections.ArrayList
+$cetExpectedDstSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+$cetExpectedSubDirSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 if ($IncludeCetDevHarness -and [System.IO.Directory]::Exists($SrcCetDir)) {
-    foreach ($cfName in @('init.lua', 'scenarios.lua')) {
-        $cfPath = Join-Path $SrcCetDir $cfName
-        if ([System.IO.File]::Exists($cfPath)) {
-            [void]$cetFilesToCopy.Add($cfPath)
-            $h = Get-FileSha256Hex $cfPath
-            $cfLen = (New-Object System.IO.FileInfo($cfPath)).Length
-            [void]$manifestLines.Add(("cet/{0}:{1}" -f $cfName, $h))
-            [void]$expectedDstFiles.Add(@{ Dst = (Join-Path $DstCetDir $cfName); Sha256 = $h; Length = [long]$cfLen })
+    $srcCetNorm = [System.IO.Path]::GetFullPath($SrcCetDir).TrimEnd('\', '/')
+    $srcCetLuaFiles = @(Get-ChildItem -LiteralPath $srcCetNorm -Filter '*.lua' -File -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName)
+    foreach ($cf in $srcCetLuaFiles) {
+        $relWin = $cf.FullName.Substring($srcCetNorm.Length + 1)
+        $relPosix = $relWin.Replace('\', '/').ToLowerInvariant()
+        $dstCetPath = [System.IO.Path]::GetFullPath((Join-Path $DstCetDir $relWin))
+        $dstCetSubDir = [System.IO.Path]::GetDirectoryName($dstCetPath)
+        [void]$cetFilesToCopy.Add(@{ Src = $cf.FullName; Rel = $relWin; RelPosix = $relPosix; Dst = $dstCetPath })
+        [void]$cetExpectedDstSet.Add($dstCetPath)
+        if (-not [string]::IsNullOrWhiteSpace($dstCetSubDir) -and $cetExpectedSubDirSet.Add($dstCetSubDir)) {
+            [void]$expectedDstDirs.Add($dstCetSubDir)
         }
+        $h = Get-FileSha256Hex $cf.FullName
+        [void]$manifestLines.Add(("cet/{0}:{1}" -f $relPosix, $h))
+        [void]$expectedDstFiles.Add(@{ Dst = $dstCetPath; Sha256 = $h; Length = [long]$cf.Length })
     }
 }
 if ($IncludeCetDevHarness -and $cetFilesToCopy.Count -gt 0) {
-    [void]$expectedDstDirs.Add($DstCetDir)
+    if ($cetExpectedSubDirSet.Add([System.IO.Path]::GetFullPath($DstCetDir))) {
+        [void]$expectedDstDirs.Add($DstCetDir)
+    }
 }
 
 $manifestArray = @($manifestLines)
@@ -730,6 +740,14 @@ if ($allDestinationsValid -and [System.IO.Directory]::Exists($DstCetParent)) {
             if ($cd.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$' -and (-not $cd.Name.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase))) {
                 $allDestinationsValid = $false
                 break
+            }
+        }
+        if ($allDestinationsValid -and [System.IO.Directory]::Exists($DstCetDir)) {
+            foreach ($dl in @(Get-ChildItem -LiteralPath $DstCetDir -Filter '*.lua' -File -Recurse -ErrorAction SilentlyContinue)) {
+                if (-not $cetExpectedDstSet.Contains([System.IO.Path]::GetFullPath($dl.FullName))) {
+                    $allDestinationsValid = $false
+                    break
+                }
             }
         }
     }
@@ -856,9 +874,13 @@ if (-not $IncludeCetDevHarness) {
         if (-not [System.IO.Directory]::Exists($DstCetDir)) {
             [System.IO.Directory]::CreateDirectory($DstCetDir) | Out-Null
         }
-        foreach ($cfPath in $cetFilesToCopy) {
-            $cfName = [System.IO.Path]::GetFileName($cfPath)
-            $dstCetFile = Join-Path $DstCetDir $cfName
+        foreach ($cfItem in $cetFilesToCopy) {
+            $cfPath = [string]$cfItem.Src
+            $dstCetFile = [string]$cfItem.Dst
+            $dstCetSub = [System.IO.Path]::GetDirectoryName($dstCetFile)
+            if (-not [string]::IsNullOrWhiteSpace($dstCetSub) -and (-not [System.IO.Directory]::Exists($dstCetSub))) {
+                [System.IO.Directory]::CreateDirectory($dstCetSub) | Out-Null
+            }
             $needsCopy = $true
             if ([System.IO.File]::Exists($dstCetFile)) {
                 if ((Get-FileSha256Hex $cfPath).Equals((Get-FileSha256Hex $dstCetFile), [StringComparison]::OrdinalIgnoreCase)) {
@@ -869,6 +891,23 @@ if (-not $IncludeCetDevHarness) {
                 Write-AtomicFileCopy -SrcPath $cfPath -DstPath $dstCetFile
                 $copiedCount++
             }
+        }
+        # Prune stale .lua files under $DstCetDir not present in source harness (preserve CET runtime files)
+        foreach ($dstLua in @(Get-ChildItem -LiteralPath $DstCetDir -Filter '*.lua' -File -Recurse -ErrorAction SilentlyContinue)) {
+            $dstLuaFull = [System.IO.Path]::GetFullPath($dstLua.FullName)
+            if (-not $cetExpectedDstSet.Contains($dstLuaFull)) {
+                [System.IO.File]::Delete($dstLuaFull)
+                $copiedCount++
+            }
+        }
+        $dstCetSubDirs = @(Get-ChildItem -LiteralPath $DstCetDir -Directory -Recurse -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)
+        foreach ($subDir in $dstCetSubDirs) {
+            try {
+                $entries = @(Get-ChildItem -LiteralPath $subDir.FullName -Force -ErrorAction SilentlyContinue)
+                if ($entries.Count -eq 0) {
+                    [System.IO.Directory]::Delete($subDir.FullName, $false)
+                }
+            } catch {}
         }
     }
 }

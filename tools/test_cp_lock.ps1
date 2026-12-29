@@ -1502,20 +1502,45 @@ Start-Sleep -Seconds 60
         foreach ($d in @($bRoot, $srcH, $sib2076, $sib2078, $thirdParty, $stashDir)) {
             [System.IO.Directory]::CreateDirectory($d) | Out-Null
         }
+        $srcScenDir = Join-Path $srcH 'scenarios'
+        [System.IO.Directory]::CreateDirectory($srcScenDir) | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $srcH 'init.lua'), '-- 2079 init')
         [System.IO.File]::WriteAllText((Join-Path $srcH 'scenarios.lua'), '-- 2079 scenarios')
+        [System.IO.File]::WriteAllText((Join-Path $srcScenDir 'core_gameplay.lua'), '-- 2079 core')
+        [System.IO.File]::WriteAllText((Join-Path $srcScenDir 'fitment_probes.lua'), '-- 2079 fitment')
         [System.IO.File]::WriteAllText((Join-Path $sib2076 'init.lua'), '-- 2076')
         [System.IO.File]::WriteAllText((Join-Path $sib2078 'init.lua'), '-- 2078')
         [System.IO.File]::WriteAllText((Join-Path $thirdParty 'init.lua'), '-- keep amm')
 
-        # 19a. Sync-CpExclusiveCetHarness stages ONLY Edgerunners2079Dev & purges siblings + stash
+        # 19a. Sync-CpExclusiveCetHarness stages ONLY Edgerunners2079Dev (recursively) & purges siblings + stash
         $dst2079 = Sync-CpExclusiveCetHarness -GameDir $gd -SourceHarnessDir $srcH -ActiveCetModName 'Edgerunners2079Dev'
         Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'init.lua'))) '19a active init.lua staged'
         Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'scenarios.lua'))) '19a active scenarios.lua staged'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'scenarios\core_gameplay.lua'))) '19a recursive scenarios/core_gameplay.lua staged'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'scenarios\fitment_probes.lua'))) '19a recursive scenarios/fitment_probes.lua staged'
         Assert-True (-not [System.IO.Directory]::Exists($sib2076)) '19a sibling 2076 purged'
         Assert-True (-not [System.IO.Directory]::Exists($sib2078)) '19a sibling 2078 purged'
         Assert-True (-not [System.IO.Directory]::Exists($stashDir)) '19a stale introskip stash purged'
         Assert-True ([System.IO.File]::Exists((Join-Path $thirdParty 'init.lua'))) '19a non-Edgerunners CET mod preserved'
+
+        # 19a2. Re-sync prunes stale scenarios/stale.lua & empty subdirs while preserving CET runtime files
+        $staleScenLua = Join-Path $dst2079 'scenarios\stale.lua'
+        $staleSubDir  = Join-Path $dst2079 'scenarios\obsolete_sub'
+        [System.IO.Directory]::CreateDirectory($staleSubDir) | Out-Null
+        [System.IO.File]::WriteAllText($staleScenLua, '-- stale')
+        [System.IO.File]::WriteAllText((Join-Path $staleSubDir 'old.lua'), '-- stale nested')
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'db.sqlite3'), 'SQLITE_KEEP')
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'config.json'), '{}')
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'Edgerunners2079Dev.log'), 'LOG_KEEP')
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'live_debug.txt'), 'DBG_KEEP')
+        $null = Sync-CpExclusiveCetHarness -GameDir $gd -SourceHarnessDir $srcH -ActiveCetModName 'Edgerunners2079Dev'
+        Assert-True (-not [System.IO.File]::Exists($staleScenLua)) '19a2 stale scenarios/stale.lua pruned'
+        Assert-True (-not [System.IO.Directory]::Exists($staleSubDir)) '19a2 empty stale subdir pruned'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'scenarios\core_gameplay.lua'))) '19a2 active submodule kept'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'db.sqlite3'))) '19a2 db.sqlite3 preserved'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'config.json'))) '19a2 config.json preserved'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'Edgerunners2079Dev.log'))) '19a2 .log preserved'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'live_debug.txt'))) '19a2 live_debug.txt preserved'
 
         # 19b. Live warm_gitl_session.json blocks purge unless IgnoreServerPid matches
         [System.IO.File]::WriteAllText((Join-Path $dst2079 'Edgerunners2079Dev.log'), 'LOG_LINE_1')
