@@ -195,6 +195,7 @@ Reusable Cyberpunk 2077 Patch 2.51 engineering reference covering REDscript 1.0.
 3. **Verify Rendered UI State**: Assert that the modal/UI controller is live, root widget is visible (`IsVisible() == true`), opacity `>= 0.95`, child count `> 0`, controls produce real state mutations, and a full close + re-open cycle succeeds with zero stuck-token latch regression.
 4. **Separate Showcase Staging from Functional Hook Assertions**: Dispatch real game events rather than bypass helpers to prove hooks fire, and match camera yaw to chassis anatomy (rear-engine `-Y` such as MaiMai uses `0.0` rear-facing vs front-engine `+Y` such as Hella uses `175.0` nose-on).
 5. **Surface UI/ECU/Door State in Telemetry**: Include `ecuOpen`, `ecuControllerActive`, `ecuRootVisible`, `ecuRootOpacity`, `ecuTab`, `ecuHasTargetVeh`, `hasPopupsManager`, `hubOpen`, `activeHubId`, and `activeVehHoodOpen` in `buildLiveSnapshot()`.
+6. **Single-Boot Physics/Timing Parameter Sweeps & Close-Up Screenshot Hygiene**: When calibrating empirical vehicle physics, suspension, or timing constants, sweep multiple candidate parameter tuples inside ONE warm/live GITL run with logged telemetry rather than cold-restarting `Cyberpunk2077.exe` per constant tweak. When capturing Tier 4 visual-QA close-ups, hide HUD widgets and frame or crop the target part to `>= 40%` of the image.
 
 ---
 
