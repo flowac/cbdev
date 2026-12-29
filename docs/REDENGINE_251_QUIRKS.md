@@ -165,7 +165,8 @@ Reusable Cyberpunk 2077 Patch 2.51 engineering reference covering REDscript 1.0.
 7. **WolvenKit.CLI Best Practices**:
    - Set `DOTNET_ROOT=%LOCALAPPDATA%\Microsoft\dotnet`.
    - Always unbundle to `$env:TEMP` (read-only against `<GameDir>`).
-   - For huge CR2W JSONs, use a streaming C# `StreamReader` (`Add-Type`) instead of Windows PowerShell 5.1 `ConvertFrom-Json`.
+   - Never spawn `WolvenKit.CLI.exe` per file in a loop (~1-4 s .NET cold start each); stage inputs into flat directories and run one directory-level `import` / `convert serialize` / `convert deserialize` call per stage (see `skills/cp2077-blender-car/SKILL.md` Phase E).
+   - Emit/patch CR2W JSON in Python (Blender's bundled `python.exe`) instead of Windows PowerShell 5.1 `ConvertTo-Json | ConvertFrom-Json` deep-clone loops. If a large CR2W JSON must be read from PS 5.1, use a streaming C# `StreamReader` (`Add-Type`) rather than `ConvertFrom-Json`.
 
 ---
 
