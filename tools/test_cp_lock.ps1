@@ -197,11 +197,11 @@ $DeployHasUninstall      = $DeployCmdInfo.Parameters.ContainsKey('Uninstall')
 
 try {
     # -----------------------------------------------------------------------
-    # Test 1: PS 5.1 AST + ASCII-Only Check
+    # Test 1: PS 5.1 AST + ASCII-Only Check (*.ps1 and *.psm1)
     # -----------------------------------------------------------------------
     Run-TestCase 'Test 1: PS 5.1 AST + ASCII-Only Check' {
-        $psFiles = @(Get-ChildItem -LiteralPath $ToolsDir -Filter '*.ps1' -File)
-        Assert-True ($psFiles.Count -ge 4) 'Expected at least 4 tools/*.ps1 files'
+        $psFiles = @(Get-ChildItem -LiteralPath $ToolsDir -File | Where-Object { $_.Extension -in @('.ps1', '.psm1') })
+        Assert-True ($psFiles.Count -ge 5) 'Expected at least 5 tools/*.ps1 and *.psm1 files'
         foreach ($f in $psFiles) {
             $tokens = $null
             $parseErrors = $null
@@ -536,6 +536,16 @@ Start-Sleep -Seconds 60
         [System.IO.File]::WriteAllText((Join-Path $cetDir 'db.sqlite3'), 'KEEP_DB')
         [System.IO.File]::WriteAllText((Join-Path $cetDir 'live_debug.txt'), 'KEEP_LOG')
 
+        # Seed stale Edgerunners2076Dev, introskip stash, and unrelated OtherCetMod under GameDir
+        $t8CetBase  = Assert-InSandbox (Join-Path $gDir 'bin\x64\plugins\cyber_engine_tweaks')
+        $t8DevDir   = Assert-InSandbox (Join-Path $t8CetBase 'mods\Edgerunners2076Dev')
+        $t8OtherCet = Assert-InSandbox (Join-Path $t8CetBase 'mods\OtherCetMod')
+        $t8StashDir = Assert-InSandbox (Join-Path $t8CetBase '_cpdevkit_introskip_cetstash_99_deadbeef')
+        foreach ($d in @($t8DevDir, $t8OtherCet, $t8StashDir)) { [System.IO.Directory]::CreateDirectory($d) | Out-Null }
+        [System.IO.File]::WriteAllText((Join-Path $t8DevDir 'init.lua'), '-- stale 2076 dev')
+        [System.IO.File]::WriteAllText((Join-Path $t8OtherCet 'init.lua'), '-- keep third party')
+        [System.IO.File]::WriteAllText((Join-Path $t8StashDir 'stale.txt'), 'stale')
+
         # 8a. Mismatched savedGamesDir -> exit 23 without deleting anything
         $badDirJournal = ([ordered]@{
             schemaVersion = 1
@@ -624,6 +634,9 @@ Start-Sleep -Seconds 60
         Assert-True (-not [System.IO.File]::Exists((Join-Path $cetDir 'gitl_input_ack.json'))) 'Stale gitl_input_ack.json deleted'
         Assert-True ([System.IO.File]::Exists((Join-Path $cetDir 'db.sqlite3'))) 'CET db.sqlite3 preserved'
         Assert-True ([System.IO.File]::Exists((Join-Path $cetDir 'live_debug.txt'))) 'CET live_debug.txt preserved'
+        Assert-True (-not [System.IO.Directory]::Exists($t8DevDir)) 'Reconcile must purge stale Edgerunners2076Dev dir'
+        Assert-True (-not [System.IO.Directory]::Exists($t8StashDir)) 'Reconcile must purge leaked _cpdevkit_introskip_cetstash_* dir'
+        Assert-True ([System.IO.File]::Exists((Join-Path $t8OtherCet 'init.lua'))) 'Reconcile must preserve non-Edgerunners CET mods'
 
         $remBakZips = @(Get-ChildItem -LiteralPath $bakDir -Filter '*.zip' -File | Sort-Object Name)
         Assert-Equal $remBakZips.Count 2 'Backup zip rotation should retain newest 2 zips'
@@ -647,7 +660,9 @@ Start-Sleep -Seconds 60
         $dstOtherScripts = Assert-InSandbox (Join-Path $gd 'r6\scripts\OtherMod')
         $dstArch    = Assert-InSandbox (Join-Path $gd 'archive\pc\mod')
         $dstCet     = Assert-InSandbox (Join-Path $gd 'bin\x64\plugins\cyber_engine_tweaks\mods\TestModDev')
-        foreach ($d in @($bRoot, $sDir, $srcScripts, $srcTweaks, $srcArch, $srcCet, $dstOtherScripts, $dstArch, $dstCet)) {
+        $dstOtherCet = Assert-InSandbox (Join-Path $gd 'bin\x64\plugins\cyber_engine_tweaks\mods\OtherCetMod')
+        $dstStale2076Dev = Assert-InSandbox (Join-Path $gd 'bin\x64\plugins\cyber_engine_tweaks\mods\Edgerunners2076Dev')
+        foreach ($d in @($bRoot, $sDir, $srcScripts, $srcTweaks, $srcArch, $srcCet, $dstOtherScripts, $dstArch, $dstCet, $dstOtherCet, $dstStale2076Dev)) {
             [System.IO.Directory]::CreateDirectory($d) | Out-Null
         }
 
@@ -663,6 +678,8 @@ Start-Sleep -Seconds 60
         [System.IO.File]::WriteAllText((Join-Path $dstArch 'TestMod_Old.archive'), 'STALE_ARCHIVE')
         [System.IO.File]::WriteAllText((Join-Path $dstCet 'db.sqlite3'), 'CET_DB')
         [System.IO.File]::WriteAllText((Join-Path $dstCet 'live_debug.txt'), 'CET_LOG')
+        [System.IO.File]::WriteAllText((Join-Path $dstOtherCet 'init.lua'), '-- keep other cet')
+        [System.IO.File]::WriteAllText((Join-Path $dstStale2076Dev 'init.lua'), '-- stale dev')
 
         $baseDepArgs = @('-SourceDir', $src, '-GameDir', $gd, '-ModFolderName', 'TestMod', '-CetModName', 'TestModDev', '-ArchivePrefix', 'TestMod', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot, '-SavedGamesDir', $sDir, '-CooldownSeconds', '0')
 
@@ -686,22 +703,37 @@ Start-Sleep -Seconds 60
             [void]$mp.WaitForExit(5000)
         }
 
-        # 9c. Full deploy
+        # 9c. Default deploy (zero *Dev CET dirs; preserves non-Edgerunners CET mods)
         $rDep1 = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
         Assert-Equal $rDep1.ExitCode 0 "Deploy 1 failed: $($rDep1.Stderr)"
         Assert-True ($rDep1.Stdout -match 'DEPLOY_OK') "Expected DEPLOY_OK, got: $($rDep1.Stdout)"
         Assert-True (-not [System.IO.File]::Exists((Join-Path $dstArch 'TestMod_Old.archive'))) 'Stale archive removed'
         Assert-True ([System.IO.File]::Exists((Join-Path $dstArch 'OtherMod.archive'))) 'OtherMod.archive preserved'
         Assert-True ([System.IO.File]::Exists((Join-Path $dstOtherScripts 'Keep.reds'))) 'OtherMod script preserved'
-        Assert-True ([System.IO.File]::Exists((Join-Path $dstCet 'db.sqlite3'))) 'CET db.sqlite3 preserved'
-        Assert-True ([System.IO.File]::Exists((Join-Path $dstCet 'live_debug.txt'))) 'CET live_debug.txt preserved'
-        Assert-True ([System.IO.File]::Exists((Join-Path $dstCet 'init.lua'))) 'CET init.lua copied'
+        Assert-True (-not [System.IO.Directory]::Exists($dstCet)) 'Default deploy must remove target *Dev CET dir'
+        Assert-True (-not [System.IO.Directory]::Exists($dstStale2076Dev)) 'Default deploy must purge stale Edgerunners2076Dev dir'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstOtherCet 'init.lua'))) 'Non-Edgerunners CET mod preserved'
         Assert-True ([System.IO.File]::Exists((Join-Path $gd '.cp_deployed_marker_TestMod.json'))) 'Per-mod marker written'
 
-        # 9d. Second deploy skips (0 copies)
+        # 9d. Second default deploy skips (0 copies)
         $rDep2 = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
         Assert-Equal $rDep2.ExitCode 0 'Deploy 2 failed'
         Assert-True ($rDep2.Stdout -match 'DEPLOY_SKIPPED.*copies=0') "Expected DEPLOY_SKIPPED copies=0, got: $($rDep2.Stdout)"
+
+        # 9d2. -IncludeCetDevHarness invalidates marker, stages CET harness, then default deploy purges it again
+        [System.IO.Directory]::CreateDirectory($dstStale2076Dev) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $dstStale2076Dev 'init.lua'), '-- sibling')
+        $rDepInc = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList ($baseDepArgs + @('-IncludeCetDevHarness'))
+        Assert-Equal $rDepInc.ExitCode 0 "IncludeCetDevHarness deploy failed: $($rDepInc.Stderr)"
+        Assert-True ($rDepInc.Stdout -match 'DEPLOY_OK') "Expected DEPLOY_OK on -IncludeCetDevHarness toggle, got: $($rDepInc.Stdout)"
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstCet 'init.lua'))) 'CET init.lua staged with -IncludeCetDevHarness'
+        Assert-True (-not [System.IO.Directory]::Exists($dstStale2076Dev)) 'Sibling Edgerunners2076Dev purged with -IncludeCetDevHarness'
+        $rDepIncSkip = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList ($baseDepArgs + @('-IncludeCetDevHarness'))
+        Assert-True ($rDepIncSkip.Stdout -match 'DEPLOY_SKIPPED') 'Second -IncludeCetDevHarness deploy should skip'
+        $rDepOff = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
+        Assert-Equal $rDepOff.ExitCode 0 'Default deploy after -IncludeCetDevHarness failed'
+        Assert-True ($rDepOff.Stdout -match 'DEPLOY_OK') 'Toggling -IncludeCetDevHarness off must invalidate marker'
+        Assert-True (-not [System.IO.Directory]::Exists($dstCet)) 'Toggling -IncludeCetDevHarness off must remove *Dev CET dir'
 
         # 9e. Script-only edit skips unchanged archive copy (mtime unchanged)
         $dstMainArch = Join-Path $dstArch 'TestMod.archive'
@@ -720,7 +752,7 @@ Start-Sleep -Seconds 60
         Assert-True ($rDep4.Stdout -match 'DEPLOY_OK') "Expected DEPLOY_OK after deleting deployed archive, got: $($rDep4.Stdout)"
         Assert-True ([System.IO.File]::Exists($dstMainArch)) 'Deleted archive restored by redeploy'
 
-        # 9g. Canonical -IncompatibleModNames + -RemoveIncompatibleMods check (preserves CET db.sqlite3)
+        # 9g. Canonical -IncompatibleModNames + -RemoveIncompatibleMods removes full *Dev dir
         if ($DeployHasRemoveIncompat) {
             $incScripts = Assert-InSandbox (Join-Path $gd 'r6\scripts\Edgerunners2079')
             $incCetDir  = Assert-InSandbox (Join-Path $gd 'bin\x64\plugins\cyber_engine_tweaks\mods\Edgerunners2079Dev')
@@ -728,27 +760,28 @@ Start-Sleep -Seconds 60
             [System.IO.Directory]::CreateDirectory($incCetDir) | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $incScripts 'Main2079.reds'), '// 2079')
             [System.IO.File]::WriteAllText((Join-Path $incCetDir 'init.lua'), '-- 2079 init')
-            [System.IO.File]::WriteAllText((Join-Path $incCetDir 'db.sqlite3'), 'KEEP_DB')
-            $incArgs = $baseDepArgs + @('-IncompatibleModNames', 'Edgerunners2079')
+            [System.IO.File]::WriteAllText((Join-Path $incCetDir 'db.sqlite3'), 'INCOMPAT_DB')
+            $incArgs = $baseDepArgs + @('-IncompatibleModNames', 'Edgerunners2079', '-DryRun')
             $rIncWarn = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $incArgs
             Assert-Equal $rIncWarn.ExitCode 0 'Warn-only deploy should succeed'
             Assert-True ($rIncWarn.Stderr -match 'INCOMPATIBLE_MOD_WARNING') 'Should emit INCOMPATIBLE_MOD_WARNING'
             Assert-True ([System.IO.Directory]::Exists($incScripts)) 'Incompatible files must remain without switch'
-            $rIncRem = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList ($incArgs + @('-RemoveIncompatibleMods'))
+            $rIncRem = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList ($baseDepArgs + @('-IncompatibleModNames', 'Edgerunners2079', '-RemoveIncompatibleMods'))
             Assert-Equal $rIncRem.ExitCode 0 "RemoveIncompatibleMods failed: $($rIncRem.Stderr)"
             Assert-True (-not [System.IO.Directory]::Exists($incScripts)) 'Incompatible scripts removed with switch'
-            Assert-True (-not [System.IO.File]::Exists((Join-Path $incCetDir 'init.lua'))) 'Incompatible CET init.lua removed'
-            Assert-True ([System.IO.File]::Exists((Join-Path $incCetDir 'db.sqlite3'))) 'Incompatible CET db.sqlite3 preserved'
+            Assert-True (-not [System.IO.Directory]::Exists($incCetDir)) 'Incompatible *Dev CET dir fully removed'
         }
 
-        # 9h. Repo-specific -Uninstall check (cb2079)
+        # 9h. Repo-specific -Uninstall removes full *Dev CET dir too
         if ($DeployHasUninstall) {
+            [System.IO.Directory]::CreateDirectory($dstCet) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $dstCet 'db.sqlite3'), 'UNINSTALL_DB')
             $rUn = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-GameDir', $gd, '-ModFolderName', 'TestMod', '-CetModName', 'TestModDev', '-ArchivePrefix', 'TestMod', '-Uninstall', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot, '-SavedGamesDir', $sDir, '-CooldownSeconds', '0')
             Assert-Equal $rUn.ExitCode 0 "Uninstall failed: $($rUn.Stderr)"
             Assert-True ($rUn.Stdout -match 'UNINSTALL_OK') "Expected UNINSTALL_OK, got: $($rUn.Stdout)"
             Assert-True (-not [System.IO.Directory]::Exists((Join-Path $gd 'r6\scripts\TestMod'))) 'Mod scripts removed by -Uninstall'
+            Assert-True (-not [System.IO.Directory]::Exists($dstCet)) 'Mod *Dev CET dir fully removed by -Uninstall'
             Assert-True ([System.IO.File]::Exists((Join-Path $dstArch 'OtherMod.archive'))) 'OtherMod.archive preserved by -Uninstall'
-            Assert-True ([System.IO.File]::Exists((Join-Path $dstCet 'db.sqlite3'))) 'CET db.sqlite3 preserved by -Uninstall'
         }
     }
 
@@ -1276,6 +1309,370 @@ Start-Sleep -Seconds 60
             Assert-True ($r2079Un.Stdout -match 'UNINSTALL_OK') "cb2079 shim expected UNINSTALL_OK, got: $($r2079Un.Stdout)"
             Assert-True (-not [System.IO.Directory]::Exists($inc2079)) 'cb2079 shim -Uninstall must remove Edgerunners2079 scripts'
         }
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 17: Crash-Safe last_alive_utc_ticks Step 3 Attribution & Exit Ordering
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 17: Managed Heartbeat Step 3 Non-Poisoning & Exit Ordering' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $bRoot = Assert-InSandbox (Join-Path $SandboxRoot 't17_broker')
+        $wt1   = Assert-InSandbox (Join-Path $SandboxRoot 't17_wt')
+        $gd    = Assert-InSandbox (Join-Path $SandboxRoot 't17_gd')
+        $sd    = Assert-InSandbox (Join-Path $SandboxRoot 't17_saves')
+        $src   = Assert-InSandbox (Join-Path $SandboxRoot 't17_src')
+        foreach ($d in @($bRoot, $wt1, $gd, $sd, (Join-Path $src 'r6\scripts\TestMod'))) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $src 'r6\scripts\TestMod\Main.reds'), '// ok')
+        $bp = Resolve-CpBrokerPaths -BrokerRoot $bRoot
+        [System.IO.Directory]::CreateDirectory($bp.StateDir) | Out-Null
+
+        # 17a. Live managed game + fresh AutoSave must NOT trigger Step 3 or poison human_activity.json
+        $mp = Start-Process -FilePath $MockExePath -ArgumentList '30000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp)
+        Start-Sleep -Milliseconds 150
+        try {
+            $mTicks = Get-CpProcessCreationTicks -TargetPid $mp.Id
+            Write-CpManagedGameRecord -RecordPath $bp.ManagedGamePath -GamePid $mp.Id -StartFileTimeTicks $mTicks -ExePath $MockExePath -RunId 't17_live'
+            $auto0 = Assert-InSandbox (Join-Path $sd 'AutoSave-0')
+            [System.IO.Directory]::CreateDirectory($auto0) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $auto0 'sav.dat'), 'MANAGED_AUTOSAVE')
+
+            $stLive = Invoke-CpLockSync -ArgList @('status', '-BrokerRoot', $bRoot, '-SavedGamesDir', $sd, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-Json')
+            Assert-Equal $stLive.ExitCode 0 '17a status failed'
+            $stObj = $stLive.Stdout | ConvertFrom-Json
+            Assert-Equal $stObj.unmanaged_game_running $false '17a managed game must not appear unmanaged'
+            Assert-Equal $stObj.human_cooldown_active $false '17a live managed game must skip Step 3 cooldown'
+            Assert-True (-not [System.IO.File]::Exists($bp.HumanActivityPath)) '17a status must not create human_activity.json'
+
+            # deploy_to_gamedir must exit 21 while managed game runs WITHOUT writing human_activity.json
+            $rDepRun = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $src, '-GameDir', $gd, '-ModFolderName', 'TestMod', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot, '-SavedGamesDir', $sd, '-CooldownSeconds', '30')
+            Assert-Equal $rDepRun.ExitCode 21 '17a deploy while managed game running must exit 21'
+            Assert-True (-not [System.IO.File]::Exists($bp.HumanActivityPath)) '17a deploy must NOT poison human_activity.json for managed PID'
+
+            # 17b. Simulate hard crash (kill game without writing last_managed_exit.json; heartbeat covers fresh save)
+            Update-CpManagedGameHeartbeat -RecordPath $bp.ManagedGamePath -GamePid $mp.Id -StartFileTimeTicks $mTicks -RunId 't17_live'
+            $mp.Kill()
+            [void]$mp.WaitForExit(3000)
+        } finally {
+            if (-not $mp.HasExited) { $mp.Kill(); [void]$mp.WaitForExit(2000) }
+        }
+
+        $rCrashRec = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt1, '-BrokerRoot', $bRoot, '-GameDir', $gd, '-SavedGamesDir', $sd, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'POST_CRASH_OK')
+        Assert-Equal $rCrashRec.ExitCode 0 "17b post-crash acquire must not self-poison: $($rCrashRec.Stderr)"
+        Assert-True (-not [System.IO.File]::Exists($bp.HumanActivityPath)) '17b human_activity.json must stay absent after managed crash'
+        Assert-True ([System.IO.File]::Exists($bp.LastManagedExitPath)) '17b last_managed_exit.json written'
+        Assert-True (-not [System.IO.File]::Exists($bp.ManagedGamePath)) '17b managed_game.json removed'
+
+        # 17c. Stop-CpManagedCyberpunkProcess writes last_managed_exit.json BEFORE deleting managed_game.json
+        $mp2 = Start-Process -FilePath $MockExePath -ArgumentList '30000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp2)
+        Start-Sleep -Milliseconds 120
+        $m2Ticks = Get-CpProcessCreationTicks -TargetPid $mp2.Id
+        Write-CpManagedGameRecord -RecordPath $bp.ManagedGamePath -GamePid $mp2.Id -StartFileTimeTicks $m2Ticks -ExePath $MockExePath -RunId 't17_stop_order'
+        if ([System.IO.File]::Exists($bp.LastManagedExitPath)) { [System.IO.File]::Delete($bp.LastManagedExitPath) }
+        Stop-CpManagedCyberpunkProcess -ExpectedPid $mp2.Id -ExpectedFileTimeTicks $m2Ticks -RecordPath $bp.ManagedGamePath -RunId 't17_stop_order'
+        Assert-True ([System.IO.File]::Exists($bp.LastManagedExitPath)) '17c Stop-CpManagedCyberpunkProcess must write last_managed_exit.json'
+        Assert-True (-not [System.IO.File]::Exists($bp.ManagedGamePath)) '17c Stop-CpManagedCyberpunkProcess must remove managed_game.json'
+        $lmeObj = Get-Content -LiteralPath $bp.LastManagedExitPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal $lmeObj.run_id 't17_stop_order' '17c last_managed_exit run_id matches'
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 18: Warm Multi-Slot Fixture Swap & Additive stagedSlotDirs Replay
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 18: Warm Fixture Swap & stagedSlotDirs Replay' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+        $bRoot = Assert-InSandbox (Join-Path $SandboxRoot 't18_broker')
+        $wt1   = Assert-InSandbox (Join-Path $SandboxRoot 't18_wt')
+        $gd    = Assert-InSandbox (Join-Path $SandboxRoot 't18_gd')
+        $sd    = Assert-InSandbox (Join-Path $SandboxRoot 't18_saves')
+        $fix2  = Assert-InSandbox (Join-Path $SandboxRoot 't18_fix2')
+        $user900 = Assert-InSandbox (Join-Path $sd 'ManualSave-900')
+        $slot901 = Assert-InSandbox (Join-Path $sd 'ManualSave-901')
+        foreach ($d in @($bRoot, $wt1, $gd, $sd, $fix2, $user900, $slot901)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $user900 'sav.dat'), 'USER_900_PRESERVE')
+        [System.IO.File]::WriteAllText((Join-Path $slot901 'sav.dat'), 'OLD_FIXTURE_901')
+        [System.IO.File]::WriteAllText((Join-Path $fix2 'sav.dat'), 'NEW_FIXTURE_V2')
+
+        $bp = Resolve-CpBrokerPaths -BrokerRoot $bRoot
+        [System.IO.Directory]::CreateDirectory($bp.SavesDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($bp.StateDir) | Out-Null
+
+        $jObj = [ordered]@{
+            schemaVersion            = 1
+            runId                    = 't18_warm'
+            savedGamesDir            = $sd
+            stagedSlotName           = 'ManualSave-901'
+            stagedSlotDir            = $slot901
+            preExistingVolatileSaves = @()
+            backupZipPath            = ''
+            runStartUtcTicks         = [DateTime]::UtcNow.AddMinutes(-2).Ticks
+            runMaxEndUtcTicks        = [DateTime]::UtcNow.AddMinutes(10).Ticks
+        }
+        Write-CpJsonAtomic -Path $bp.ActiveJournalPath -Object $jObj -Depth 6
+
+        # 18a. Normal warm fixture swap allocates ManualSave-902, deletes 901, preserves user ManualSave-900
+        $swap = Invoke-CpSwapWarmSaveFixture -JournalPath $bp.ActiveJournalPath -SavedGamesDir $sd -FixtureSourceDir $fix2 -CurrentSlotName 'ManualSave-901' -MinSlotNum 900 -MaxSlotNum 999
+        Assert-Equal $swap.NewSlotName 'ManualSave-902' '18a swap should skip existing 900/901 and pick ManualSave-902'
+        Assert-True ([System.IO.File]::Exists((Join-Path $swap.NewSlotDir 'sav.dat'))) '18a new slot populated'
+        Assert-True (-not [System.IO.Directory]::Exists($slot901)) '18a old slot removed'
+        Assert-True ([System.IO.File]::Exists((Join-Path $user900 'sav.dat'))) '18a pre-existing user ManualSave-900 preserved'
+
+        # 18a2. Add-CpWarmPrestagedFixtures pre-stages sibling fixtures into distinct ManualSave-9yy slots and records stagedSlotDirs
+        $preRoot = Assert-InSandbox (Join-Path $SandboxRoot 't18_prestage_root')
+        $preS1 = Join-Path $preRoot 'S1_Base'
+        $preS2 = Join-Path $preRoot 'S2_Alt'
+        foreach ($d in @($preS1, $preS2)) { [System.IO.Directory]::CreateDirectory($d) | Out-Null }
+        [System.IO.File]::WriteAllText((Join-Path $preS1 'metadata.9.json'), '{}')
+        [System.IO.File]::WriteAllText((Join-Path $preS1 'sav.dat'), 'S1_DATA')
+        [System.IO.File]::WriteAllText((Join-Path $preS2 'metadata.9.json'), '{}')
+        [System.IO.File]::WriteAllText((Join-Path $preS2 'sav.dat'), 'S2_DATA')
+        $preMap = Add-CpWarmPrestagedFixtures -JournalPath $bp.ActiveJournalPath -SavedGamesDir $sd -FixturesRoot $preRoot -PrimaryFixtureName 'S1_Base' -PrimarySlotName 'ManualSave-902' -MinSlotNum 900 -MaxSlotNum 999
+        Assert-Equal $preMap['S1_Base'] 'ManualSave-902' '18a2 primary slot preserved'
+        Assert-Equal $preMap['S2_Alt'] 'ManualSave-901' '18a2 sibling S2_Alt pre-staged into free ManualSave-901'
+        Assert-True ([System.IO.File]::Exists((Join-Path $slot901 'sav.dat'))) '18a2 S2_Alt sav.dat copied'
+
+        # 18b. Simulate crash with BOTH 901 and 902 in stagedSlotDirs -> cp_lock replay deletes both & preserves 900
+        [System.IO.Directory]::CreateDirectory($slot901) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $slot901 'sav.dat'), 'CRASH_LEFTOVER_901')
+        $midSwapJ = [ordered]@{
+            schemaVersion            = 1
+            runId                    = 't18_crash'
+            savedGamesDir            = $sd
+            stagedSlotName           = 'ManualSave-902'
+            stagedSlotDir            = $swap.NewSlotDir
+            stagedSlotDirs           = @($slot901, $swap.NewSlotDir)
+            preExistingVolatileSaves = @()
+            backupZipPath            = ''
+            runStartUtcTicks         = [DateTime]::UtcNow.AddMinutes(-2).Ticks
+            runMaxEndUtcTicks        = [DateTime]::UtcNow.AddMinutes(10).Ticks
+        }
+        Write-CpJsonAtomic -Path $bp.ActiveJournalPath -Object $midSwapJ -Depth 6
+
+        $rMid = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt1, '-BrokerRoot', $bRoot, '-GameDir', $gd, '-SavedGamesDir', $sd, '-GameProcessName', $MockProcName, '-CooldownSeconds', '2', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'MID_SWAP_REPLAY_OK')
+        Assert-Equal $rMid.ExitCode 0 "18b mid-swap replay failed: $($rMid.Stderr)"
+        Assert-True (-not [System.IO.Directory]::Exists($slot901)) '18b old slot 901 deleted'
+        Assert-True (-not [System.IO.Directory]::Exists($swap.NewSlotDir)) '18b new slot 902 deleted'
+        Assert-True ([System.IO.File]::Exists((Join-Path $user900 'sav.dat'))) '18b user ManualSave-900 preserved'
+        Assert-True (-not [System.IO.File]::Exists($bp.ActiveJournalPath)) '18b journal removed'
+
+        # 18c. Invalid stagedSlotDirs entry (non-9xx) fails closed in CpGitlCommon & cp_lock
+        $badSlot = Assert-InSandbox (Join-Path $sd 'ManualSave-0')
+        [System.IO.Directory]::CreateDirectory($badSlot) | Out-Null
+        $badJ = [ordered]@{
+            schemaVersion            = 1
+            runId                    = 't18_bad'
+            savedGamesDir            = $sd
+            stagedSlotName           = 'ManualSave-902'
+            stagedSlotDir            = $swap.NewSlotDir
+            stagedSlotDirs           = @($badSlot)
+            preExistingVolatileSaves = @()
+            backupZipPath            = ''
+            runStartUtcTicks         = [DateTime]::UtcNow.AddMinutes(-2).Ticks
+        }
+        Write-CpJsonAtomic -Path $bp.ActiveJournalPath -Object $badJ -Depth 6
+        $rBad = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt1, '-BrokerRoot', $bRoot, '-GameDir', $gd, '-SavedGamesDir', $sd, '-GameProcessName', $MockProcName, '-CooldownSeconds', '2', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+        Assert-Equal $rBad.ExitCode 23 '18c invalid stagedSlotDirs must fail closed exit 23'
+        Assert-True ([System.IO.Directory]::Exists($badSlot)) '18c ManualSave-0 must never be deleted'
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 19: Exclusive Edgerunners207*Dev Staging & Teardown Purge
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 19: Exclusive Edgerunners207*Dev Staging & Purge' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $bRoot = Assert-InSandbox (Join-Path $SandboxRoot 't19_broker')
+        $gd    = Assert-InSandbox (Join-Path $SandboxRoot 't19_gd')
+        $srcH  = Assert-InSandbox (Join-Path $SandboxRoot 't19_harness')
+        $archDir = Assert-InSandbox (Join-Path $SandboxRoot 't19_logs')
+        $cetBase = Assert-InSandbox (Join-Path $gd 'bin\x64\plugins\cyber_engine_tweaks')
+        $modsDir = Assert-InSandbox (Join-Path $cetBase 'mods')
+        $sib2076 = Assert-InSandbox (Join-Path $modsDir 'Edgerunners2076Dev')
+        $sib2078 = Assert-InSandbox (Join-Path $modsDir 'Edgerunners2078Dev')
+        $thirdParty = Assert-InSandbox (Join-Path $modsDir 'AppearanceMenuMod')
+        $stashDir = Assert-InSandbox (Join-Path $cetBase '_cpdevkit_introskip_cetstash_12_abcdef01')
+        foreach ($d in @($bRoot, $srcH, $sib2076, $sib2078, $thirdParty, $stashDir)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $srcH 'init.lua'), '-- 2079 init')
+        [System.IO.File]::WriteAllText((Join-Path $srcH 'scenarios.lua'), '-- 2079 scenarios')
+        [System.IO.File]::WriteAllText((Join-Path $sib2076 'init.lua'), '-- 2076')
+        [System.IO.File]::WriteAllText((Join-Path $sib2078 'init.lua'), '-- 2078')
+        [System.IO.File]::WriteAllText((Join-Path $thirdParty 'init.lua'), '-- keep amm')
+
+        # 19a. Sync-CpExclusiveCetHarness stages ONLY Edgerunners2079Dev & purges siblings + stash
+        $dst2079 = Sync-CpExclusiveCetHarness -GameDir $gd -SourceHarnessDir $srcH -ActiveCetModName 'Edgerunners2079Dev'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'init.lua'))) '19a active init.lua staged'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst2079 'scenarios.lua'))) '19a active scenarios.lua staged'
+        Assert-True (-not [System.IO.Directory]::Exists($sib2076)) '19a sibling 2076 purged'
+        Assert-True (-not [System.IO.Directory]::Exists($sib2078)) '19a sibling 2078 purged'
+        Assert-True (-not [System.IO.Directory]::Exists($stashDir)) '19a stale introskip stash purged'
+        Assert-True ([System.IO.File]::Exists((Join-Path $thirdParty 'init.lua'))) '19a non-Edgerunners CET mod preserved'
+
+        # 19b. Live warm_gitl_session.json blocks purge unless IgnoreServerPid matches
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'Edgerunners2079Dev.log'), 'LOG_LINE_1')
+        [System.IO.File]::WriteAllText((Join-Path $dst2079 'live_debug.txt'), 'DBG_LINE_1')
+        Write-CpWarmSessionRecord -BrokerRoot $bRoot -SessionData @{
+            sessionId           = 't19_ws'
+            repoName            = 'cb2079'
+            serverPid           = $PID
+            serverStartUtcTicks = (Get-CpProcessCreationTicks -TargetPid $PID)
+            gamePid             = 0
+            gameStartUtcTicks   = 0
+        }
+        $skipRes = Remove-CpAllDevCetHarnesses -GameDir $gd -ArchiveLogsToDir $archDir -BrokerRoot $bRoot -GameProcessName $MockProcName
+        Assert-Equal $skipRes.Skipped $true '19b live warm session must skip purge'
+        Assert-Equal $skipRes.Reason 'WarmSessionLive' '19b skip reason must be WarmSessionLive'
+        Assert-True ([System.IO.Directory]::Exists($dst2079)) '19b active harness preserved while warm session live'
+
+        # 19c. After removing warm session record, purge archives logs first then removes all *Dev dirs
+        Remove-CpWarmSessionRecord -BrokerRoot $bRoot
+        $purgeRes = Remove-CpAllDevCetHarnesses -GameDir $gd -ArchiveLogsToDir $archDir -BrokerRoot $bRoot -GameProcessName $MockProcName
+        Assert-Equal $purgeRes.Skipped $false '19c purge should run'
+        Assert-True (-not [System.IO.Directory]::Exists($dst2079)) '19c active *Dev dir purged'
+        Assert-True ([System.IO.File]::Exists((Join-Path $archDir 'Edgerunners2079Dev.log'))) '19c log archived before delete'
+        Assert-True ([System.IO.File]::Exists((Join-Path $archDir 'Edgerunners2079Dev_live_debug.txt'))) '19c live_debug archived before delete'
+        Assert-True ([System.IO.File]::Exists((Join-Path $thirdParty 'init.lua'))) '19c non-Edgerunners CET mod preserved'
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 20: Invoke-CpPruneTestResults Retention & Safety
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 20: Invoke-CpPruneTestResults Retention & Safety' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $resRoot = Assert-InSandbox (Join-Path $SandboxRoot 't20_results')
+        [System.IO.Directory]::CreateDirectory($resRoot) | Out-Null
+
+        # Root file (legacy journal) and non-matching custom dir must never be deleted
+        $rootJournal = Join-Path $resRoot 'active_save_journal.json'
+        $customDir   = Join-Path $resRoot 'manual_notes'
+        [System.IO.File]::WriteAllText($rootJournal, '{"legacy":true}')
+        [System.IO.Directory]::CreateDirectory($customDir) | Out-Null
+
+        # Create 14 timestamped dirs with explicit CreationTimeUtc ordering
+        $baseUtc = [DateTime]::UtcNow.AddHours(-20)
+        $createdDirs = @()
+        for ($i = 1; $i -le 14; $i++) {
+            $dName = if (($i % 2) -eq 0) { "20260417_10{0:D2}00_abcd1234" -f $i } else { "20260417_10{0:D2}00" -f $i }
+            $dPath = Join-Path $resRoot $dName
+            [System.IO.Directory]::CreateDirectory($dPath) | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $dPath 'report.json'), ('X' * 1024))
+            [System.IO.Directory]::SetCreationTimeUtc($dPath, $baseUtc.AddMinutes($i))
+            $createdDirs += $dPath
+        }
+        $protectedOld = $createdDirs[0] # oldest run, explicitly protected
+
+        # 20a. DryRun reports 3 deletions (14 total - 1 protected - 10 kept = 3) without deleting anything
+        $dryRes = Invoke-CpPruneTestResults -ResultsRoot $resRoot -KeepLatestRuns 10 -ProtectDirs @($protectedOld) -DryRun
+        Assert-Equal @($dryRes.Deleted).Count 3 '20a DryRun should plan 3 deletions'
+        Assert-True ($dryRes.ReclaimedBytes -ge 3072) '20a DryRun should report reclaimed bytes'
+        Assert-True ([System.IO.Directory]::Exists($createdDirs[1])) '20a DryRun must not delete dirs'
+
+        # 20b. Real prune deletes oldest 3 non-protected, keeps 10 newest + protected + customDir + rootJournal
+        $realRes = Invoke-CpPruneTestResults -ResultsRoot $resRoot -KeepLatestRuns 10 -ProtectDirs @($protectedOld)
+        Assert-Equal @($realRes.Deleted).Count 3 '20b Real prune should delete 3 dirs'
+        Assert-True ([System.IO.Directory]::Exists($protectedOld)) '20b Protected oldest dir preserved'
+        Assert-True (-not [System.IO.Directory]::Exists($createdDirs[1])) '20b 2nd oldest dir deleted'
+        Assert-True (-not [System.IO.Directory]::Exists($createdDirs[2])) '20b 3rd oldest dir deleted'
+        Assert-True (-not [System.IO.Directory]::Exists($createdDirs[3])) '20b 4th oldest dir deleted'
+        Assert-True ([System.IO.Directory]::Exists($createdDirs[4])) '20b 5th oldest (10th newest) kept'
+        Assert-True ([System.IO.Directory]::Exists($createdDirs[13])) '20b newest kept'
+        Assert-True ([System.IO.File]::Exists($rootJournal)) '20b root file preserved'
+        Assert-True ([System.IO.Directory]::Exists($customDir)) '20b non-matching custom dir preserved'
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 21: Warm Session FIFO File-IPC, WarmStatus, HUMAN_PAUSE & ModStat
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 21: Warm Session FIFO IPC, WarmStatus & HUMAN_PAUSE' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $bRoot = Assert-InSandbox (Join-Path $SandboxRoot 't21_broker')
+        $wt    = Assert-InSandbox (Join-Path $SandboxRoot 't21_wt')
+        $wtScr = Assert-InSandbox (Join-Path $wt 'r6\scripts\Edgerunners2076')
+        [System.IO.Directory]::CreateDirectory($bRoot) | Out-Null
+        [System.IO.Directory]::CreateDirectory($wtScr) | Out-Null
+        $redsFile = Join-Path $wtScr 'Probe.reds'
+        [System.IO.File]::WriteAllText($redsFile, '// v1')
+
+        # 21a. Fast worktree mod stat detects file edits
+        $stat1 = Get-CpWorktreeModStat -WorktreeRoot $wt -ModFolderName 'Edgerunners2076'
+        Assert-Equal $stat1.fileCount 1 '21a fileCount should be 1'
+        Assert-Equal (Test-CpWorktreeModStatChanged -BootStat $stat1 -CurrentStat $stat1) $false '21a unchanged stat'
+        [System.IO.File]::WriteAllText($redsFile, '// v2 longer')
+        $stat2 = Get-CpWorktreeModStat -WorktreeRoot $wt -ModFolderName 'Edgerunners2076'
+        Assert-Equal (Test-CpWorktreeModStatChanged -BootStat $stat1 -CurrentStat $stat2) $true '21a changed stat detected'
+
+        # 21b. Spawn a tiny mock warm server process using CpGitlCommon FIFO helpers
+        $mockSrv = Assert-InSandbox (Join-Path $SandboxRoot 't21_warm_srv.ps1')
+        $modPathEsc = (Join-Path $ToolsDir 'CpGitlCommon.psm1').Replace("'", "''")
+        $bRootEsc   = $bRoot.Replace("'", "''")
+        $srvBody = @"
+Import-Module '$modPathEsc' -Force
+`$myTicks = Get-CpProcessCreationTicks -TargetPid `$PID
+Write-CpWarmSessionRecord -BrokerRoot '$bRootEsc' -SessionData @{
+    sessionId           = 't21_sess'
+    repoName            = 'cb2076'
+    cetModName          = 'Edgerunners2076Dev'
+    serverPid           = `$PID
+    serverStartUtcTicks = `$myTicks
+    gamePid             = `$PID
+    gameStartUtcTicks   = `$myTicks
+}
+`$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (`$sw.Elapsed.TotalSeconds -lt 15) {
+    `$req = Read-CpNextWarmRequest -BrokerRoot '$bRootEsc'
+    if (`$null -ne `$req) {
+        if (`$req.action -eq 'stop') {
+            Write-CpWarmResponse -BrokerRoot '$bRootEsc' -RequestId `$req.reqId -ResponseObj @{ ok = `$true; exitCode = 0; stopped = `$true }
+            break
+        }
+        Write-CpWarmResponse -BrokerRoot '$bRootEsc' -RequestId `$req.reqId -ResponseObj @{ ok = `$true; exitCode = 0; mode = 'warm'; echo = `$req.payload.tag }
+    }
+    Start-Sleep -Milliseconds 50
+}
+Remove-CpWarmSessionRecord -BrokerRoot '$bRootEsc'
+"@
+        [System.IO.File]::WriteAllText($mockSrv, $srvBody)
+        $srvProc = Start-TrackedPs -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mockSrv)
+
+        # Wait for WarmStatus to become live
+        $liveReady = $false
+        $wSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($wSw.Elapsed.TotalSeconds -lt 10) {
+            $ws = Get-CpWarmSessionStatus -BrokerRoot $bRoot -RepoName 'cb2076'
+            if ($ws.isLive -and $ws.gameAlive -and $ws.repoMatches) { $liveReady = $true; break }
+            Start-Sleep -Milliseconds 80
+        }
+        Assert-True $liveReady '21b WarmStatus must detect live mock server'
+
+        # 21c. Send-CpWarmRequest round-trip
+        $rSend = Send-CpWarmRequest -BrokerRoot $bRoot -RepoName 'cb2076' -Action 'run' -Payload @{ tag = 'hello_warm' } -WaitTimeoutSec 10
+        Assert-Equal $rSend.ExitCode 0 "21c Send-CpWarmRequest failed: $($rSend.Error)"
+        Assert-Equal $rSend.Response.echo 'hello_warm' '21c warm response echo matches'
+
+        # 21d. HUMAN_PAUSE causes Send-CpWarmRequest to return exit 20
+        $bp21 = Resolve-CpBrokerPaths -BrokerRoot $bRoot
+        [System.IO.File]::WriteAllText($bp21.HumanPausePath, '{"paused":true}')
+        $rPause = Send-CpWarmRequest -BrokerRoot $bRoot -RepoName 'cb2076' -Action 'run' -Payload @{ tag = 'blocked' } -WaitTimeoutSec 5
+        Assert-Equal $rPause.ExitCode 20 '21d HUMAN_PAUSE must return exit 20'
+        [System.IO.File]::Delete($bp21.HumanPausePath)
+
+        # 21e. Stop request cleanly stops server and clears warm_gitl_session.json
+        $rStop = Send-CpWarmRequest -BrokerRoot $bRoot -RepoName 'cb2076' -Action 'stop' -WaitTimeoutSec 10
+        Assert-Equal $rStop.ExitCode 0 "21e Stop request failed: $($rStop.Error)"
+        Assert-True ($srvProc.WaitForExit(5000)) '21e mock warm server exited cleanly'
+        $wsAfter = Get-CpWarmSessionStatus -BrokerRoot $bRoot -RepoName 'cb2076'
+        Assert-Equal $wsAfter.exists $false '21e warm_gitl_session.json removed after stop'
     }
 } finally {
     foreach ($p in @($TrackedProcs)) {

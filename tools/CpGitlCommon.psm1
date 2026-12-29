@@ -100,6 +100,9 @@ public static class CpGitlNativeV1 {
     public static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
 
     public static long TryGetProcessCreationTicks(int pid) {
@@ -110,6 +113,27 @@ public static class CpGitlNativeV1 {
             FILETIME ct, et, kt, ut;
             if (!GetProcessTimes(h, out ct, out et, out kt, out ut)) return 0;
             return ct.ToTicks();
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    public static bool IsProcessAliveExact(int pid, long expectedCreationTicks) {
+        if (pid <= 0) return false;
+        IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+        if (h == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            return (err == 5);
+        }
+        try {
+            uint exitCode;
+            if (!GetExitCodeProcess(h, out exitCode) || exitCode != 259u) return false;
+            if (expectedCreationTicks > 0) {
+                FILETIME ct, et, kt, ut;
+                if (!GetProcessTimes(h, out ct, out et, out kt, out ut)) return false;
+                if (ct.ToTicks() != expectedCreationTicks) return false;
+            }
+            return true;
         } finally {
             CloseHandle(h);
         }
@@ -292,6 +316,10 @@ public static class CpGitlNativeV1 {
 function Get-CpJsonProp {
     param([object]$Obj, [string]$Name, [object]$Default = $null)
     if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Name)) { return $Obj[$Name] }
+        return $Default
+    }
     $p = $Obj.PSObject.Properties[$Name]
     if ($null -eq $p) { return $Default }
     return $p.Value
@@ -322,15 +350,66 @@ function Get-CpSaveDirNewestWriteUtcTicks {
     return $newest
 }
 
+function Test-CpIsReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        if ([System.IO.Directory]::Exists($Path) -or [System.IO.File]::Exists($Path)) {
+            $attr = [System.IO.File]::GetAttributes($Path)
+            return (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        }
+    } catch {}
+    return $false
+}
+
+function Test-CpHasNestedReparsePoint {
+    param([string]$RootDir)
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not [System.IO.Directory]::Exists($RootDir)) {
+        return $false
+    }
+    if (Test-CpIsReparsePoint -Path $RootDir) { return $true }
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($RootDir)
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $subDirs = @()
+        try { $subDirs = [System.IO.Directory]::GetDirectories($cur) } catch { return $true }
+        foreach ($sd in $subDirs) {
+            if (Test-CpIsReparsePoint -Path $sd) { return $true }
+            $stack.Push($sd)
+        }
+        $files = @()
+        try { $files = [System.IO.Directory]::GetFiles($cur) } catch { return $true }
+        foreach ($f in $files) {
+            if (Test-CpIsReparsePoint -Path $f) { return $true }
+        }
+    }
+    return $false
+}
+
 function Remove-CpDirectoryWithRetry {
     param(
         [string]$Path,
         [int]$MaxAttempts = 5,
         [int]$DelayMs = 400
     )
-    if (-not [System.IO.Directory]::Exists($Path)) { return $true }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.Directory]::Exists($Path)) { return $true }
+    if (Test-CpIsReparsePoint -Path $Path) {
+        Write-Warning ("Refusing recursive delete of ReparsePoint directory: {0}" -f $Path)
+        return $false
+    }
     for ($i = 1; $i -le $MaxAttempts; $i++) {
         try {
+            try {
+                foreach ($f in [System.IO.Directory]::GetFiles($Path, '*', [System.IO.SearchOption]::AllDirectories)) {
+                    try {
+                        $fa = [System.IO.File]::GetAttributes($f)
+                        if (($fa -band ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)) -ne 0) {
+                            [System.IO.File]::SetAttributes($f, [System.IO.FileAttributes]::Normal)
+                        }
+                    } catch {}
+                }
+            } catch {}
             Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
             return $true
         } catch {
@@ -357,6 +436,8 @@ function Resolve-CpBrokerPaths {
         ManagedGamePath     = (Join-Path $stateDir 'managed_game.json')
         HumanActivityPath   = (Join-Path $stateDir 'human_activity.json')
         LastManagedExitPath = (Join-Path $stateDir 'last_managed_exit.json')
+        WarmSessionPath     = (Join-Path $stateDir 'warm_gitl_session.json')
+        WarmIpcDir          = (Join-Path $stateDir 'warm_ipc')
         ActiveJournalPath   = (Join-Path $savesDir 'active_save_journal.json')
         HumanPausePath      = (Join-Path $eff 'HUMAN_PAUSE')
     }
@@ -420,6 +501,19 @@ function Write-CpJsonAtomic {
     throw ("Write-CpJsonAtomic failed for '{0}': {1}" -f $Path, $lastErr.Exception.Message)
 }
 
+function Get-CpProcessCreationTicks {
+    param([Parameter(Mandatory = $true)][int]$TargetPid)
+    return [int64][CpGitlNativeV1]::TryGetProcessCreationTicks($TargetPid)
+}
+
+function Test-CpProcessAliveExact {
+    param(
+        [Parameter(Mandatory = $true)][int]$TargetPid,
+        [int64]$ExpectedCreationTicks = 0
+    )
+    return [bool][CpGitlNativeV1]::IsProcessAliveExact($TargetPid, $ExpectedCreationTicks)
+}
+
 function Write-CpManagedGameRecord {
     param(
         [Parameter(Mandatory = $true)][string]$RecordPath,
@@ -429,14 +523,34 @@ function Write-CpManagedGameRecord {
         [string]$RunId = ''
     )
     $startUtcIso = [DateTime]::FromFileTimeUtc($StartFileTimeTicks).ToString('o')
+    $nowTicks = [int64][DateTime]::UtcNow.Ticks
     $rec = [ordered]@{
         pid                  = $GamePid
         start_time_utc_ticks = $StartFileTimeTicks
         start_time_utc       = $startUtcIso
         exe_path             = $ExePath
         run_id               = $RunId
+        last_alive_utc_ticks = $nowTicks
     }
     Write-CpJsonAtomic -Path $RecordPath -Object $rec -Depth 5
+}
+
+function Update-CpManagedGameHeartbeat {
+    param(
+        [Parameter(Mandatory = $true)][string]$RecordPath,
+        [Parameter(Mandatory = $true)][int]$GamePid,
+        [Parameter(Mandatory = $true)][int64]$StartFileTimeTicks,
+        [string]$ExePath = '',
+        [string]$RunId = ''
+    )
+    if (([string]::IsNullOrWhiteSpace($ExePath) -or [string]::IsNullOrWhiteSpace($RunId)) -and [System.IO.File]::Exists($RecordPath)) {
+        try {
+            $existing = Get-Content -LiteralPath $RecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]::IsNullOrWhiteSpace($ExePath)) { $ExePath = [string](Get-CpJsonProp $existing 'exe_path' '') }
+            if ([string]::IsNullOrWhiteSpace($RunId))   { $RunId   = [string](Get-CpJsonProp $existing 'run_id' '') }
+        } catch {}
+    }
+    Write-CpManagedGameRecord -RecordPath $RecordPath -GamePid $GamePid -StartFileTimeTicks $StartFileTimeTicks -ExePath $ExePath -RunId $RunId
 }
 
 function Remove-CpManagedGameRecord {
@@ -470,19 +584,37 @@ function Stop-CpManagedCyberpunkProcess {
         [Parameter(Mandatory = $true)][int]$ExpectedPid,
         [Parameter(Mandatory = $true)][int64]$ExpectedFileTimeTicks,
         [Parameter(Mandatory = $true)][string]$RecordPath,
-        [string]$Reason = 'managed cleanup'
+        [string]$Reason = 'managed cleanup',
+        [string]$LastManagedExitPath = '',
+        [string]$RunId = ''
     )
     $p = $null
     try {
         $p = Get-Process -Id $ExpectedPid -ErrorAction SilentlyContinue
     } catch {}
     if ($null -ne $p -and -not $p.HasExited) {
-        $actualTicks = [int64]$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+        $actualTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks($ExpectedPid)
+        if ($actualTicks -le 0) {
+            try { $actualTicks = [int64]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+        }
         if ($ExpectedFileTimeTicks -gt 0 -and $actualTicks -ne $ExpectedFileTimeTicks) {
             throw "Refusing to stop PID ${ExpectedPid}: start_time_utc_ticks mismatch (expected $ExpectedFileTimeTicks, got $actualTicks)."
         }
         try { Stop-Process -Id $ExpectedPid -Force -ErrorAction SilentlyContinue } catch {}
         try { Wait-Process -Id $ExpectedPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}
+    }
+    $effLmePath = $LastManagedExitPath
+    if ([string]::IsNullOrWhiteSpace($effLmePath) -and -not [string]::IsNullOrWhiteSpace($RecordPath)) {
+        $recParent = [System.IO.Path]::GetDirectoryName($RecordPath)
+        if (-not [string]::IsNullOrWhiteSpace($recParent)) {
+            $effLmePath = Join-Path $recParent 'last_managed_exit.json'
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($effLmePath)) {
+        $nowTicks = [int64][DateTime]::UtcNow.Ticks
+        try {
+            Write-CpLastManagedExit -RecordPath $effLmePath -GamePid $ExpectedPid -StartFileTimeTicks $ExpectedFileTimeTicks -RunId $RunId -ExitUtcTicks $nowTicks -SavesSettledUtcTicks $nowTicks
+        } catch {}
     }
     Remove-CpManagedGameRecord -RecordPath $RecordPath
 }
@@ -537,8 +669,10 @@ function Write-CpHumanActivityIfUnmanaged {
     $haPath = Join-Path $StateDir 'human_activity.json'
     $unmProc = $null
     foreach ($p in $running) {
-        $pTicks = [int64]0
-        try { $pTicks = [int64]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+        $pTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks([int]$p.Id)
+        if ($pTicks -le 0) {
+            try { $pTicks = [int64]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+        }
         if (-not (Test-CpManagedGameOwnership -TargetPid ([int]$p.Id) -TargetStartUtcTicks $pTicks -RecordPath $mgPath)) {
             $unmProc = @{ Id = [int]$p.Id; Ticks = $pTicks }
             break
@@ -799,6 +933,29 @@ function Invoke-CpSaveJournalRecovery {
         throw "Fail-closed save journal recovery: stagedSlotDir '$stagedDirNorm' is not strict direct child '$stagedSlotName' of '$targetDirNorm'."
     }
 
+    $stagedDirsToRemove = New-Object System.Collections.Generic.List[string]
+    $stagedSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($stagedSeen.Add($stagedDirNorm)) {
+        $stagedDirsToRemove.Add($stagedDirNorm) | Out-Null
+    }
+    $extraStagedRaw = Get-CpJsonProp $jObj 'stagedSlotDirs' $null
+    if ($null -ne $extraStagedRaw) {
+        foreach ($extraEntry in @($extraStagedRaw)) {
+            $extraStr = [string]$extraEntry
+            if ([string]::IsNullOrWhiteSpace($extraStr)) { continue }
+            $extraNorm = Normalize-CpFullDir $extraStr
+            $extraParentNorm = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($extraNorm))
+            $extraLeaf = [System.IO.Path]::GetFileName($extraNorm)
+            if (-not $extraParentNorm.Equals($targetDirNorm, [System.StringComparison]::OrdinalIgnoreCase) -or
+                ($extraLeaf -notmatch '^ManualSave-9\d\d$')) {
+                throw "Fail-closed save journal recovery: stagedSlotDirs entry '$extraNorm' is not strict direct ManualSave-9xx child of '$targetDirNorm'."
+            }
+            if ($stagedSeen.Add($extraNorm)) {
+                $stagedDirsToRemove.Add($extraNorm) | Out-Null
+            }
+        }
+    }
+
     Assert-CpHumanSaveGuardSafe -JournalObj $jObj -SavedGamesDirNorm $targetDirNorm -BrokerStateDir $BrokerStateDir -WitnessedManagedCleanup $WitnessedManagedCleanup
 
     $preSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -890,8 +1047,12 @@ function Invoke-CpSaveJournalRecovery {
         }
 
         $stagedRemoved = $true
-        if ([System.IO.Directory]::Exists($stagedDirNorm)) {
-            $stagedRemoved = Remove-CpDirectoryWithRetry -Path $stagedDirNorm
+        foreach ($sdRem in $stagedDirsToRemove) {
+            if ([System.IO.Directory]::Exists($sdRem)) {
+                if (-not (Remove-CpDirectoryWithRetry -Path $sdRem)) {
+                    $stagedRemoved = $false
+                }
+            }
         }
 
         if ($stagedRemoved) {
@@ -912,11 +1073,860 @@ function Invoke-CpSaveJournalRecovery {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Upgrade #5: Exclusive Edgerunners207*Dev CET Harness Lifecycle & Pruning
+# ---------------------------------------------------------------------------
+function Get-CpWarmSessionStatus {
+    param(
+        [string]$BrokerRoot = '',
+        [string]$RepoName = ''
+    )
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    $wsPath = $bp.WarmSessionPath
+    if (-not [System.IO.File]::Exists($wsPath)) {
+        return [ordered]@{
+            exists      = $false
+            isLive      = $false
+            serverAlive = $false
+            gameAlive   = $false
+            repoMatches = $false
+            sessionPath = $wsPath
+            session     = $null
+        }
+    }
+    $obj = $null
+    try {
+        $obj = Get-Content -LiteralPath $wsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return [ordered]@{
+            exists      = $true
+            isLive      = $false
+            serverAlive = $false
+            gameAlive   = $false
+            repoMatches = $false
+            sessionPath = $wsPath
+            session     = $null
+        }
+    }
+    $schema = [int](Get-CpJsonProp $obj 'schemaVersion' 0)
+    $sPid   = [int](Get-CpJsonProp $obj 'serverPid' 0)
+    $sTicks = [int64](Get-CpJsonProp $obj 'serverStartUtcTicks' 0)
+    $gPid   = [int](Get-CpJsonProp $obj 'gamePid' 0)
+    $gTicks = [int64](Get-CpJsonProp $obj 'gameStartUtcTicks' 0)
+    $sRepo  = [string](Get-CpJsonProp $obj 'repoName' '')
+
+    $serverAlive = ($schema -eq 1) -and ($sPid -gt 0) -and (Test-CpProcessAliveExact -TargetPid $sPid -ExpectedCreationTicks $sTicks)
+    $gameAlive   = ($schema -eq 1) -and ($gPid -gt 0) -and (Test-CpProcessAliveExact -TargetPid $gPid -ExpectedCreationTicks $gTicks)
+    $repoMatches = [string]::IsNullOrWhiteSpace($RepoName) -or $sRepo.Equals($RepoName, [System.StringComparison]::OrdinalIgnoreCase)
+
+    return [ordered]@{
+        exists      = $true
+        isLive      = $serverAlive
+        serverAlive = $serverAlive
+        gameAlive   = $gameAlive
+        repoMatches = $repoMatches
+        sessionPath = $wsPath
+        session     = $obj
+    }
+}
+
+function Sync-CpExclusiveCetHarness {
+    param(
+        [Parameter(Mandatory = $true)][string]$GameDir,
+        [Parameter(Mandatory = $true)][string]$SourceHarnessDir,
+        [Parameter(Mandatory = $true)][string]$ActiveCetModName
+    )
+    if ($ActiveCetModName -notmatch '^Edgerunners207[0-9A-Za-z_]*Dev$') {
+        throw "Invalid ActiveCetModName '$ActiveCetModName': must match ^Edgerunners207[0-9A-Za-z_]*Dev$."
+    }
+    $srcNorm = Normalize-CpFullDir $SourceHarnessDir
+    $srcInit = Join-Path $srcNorm 'init.lua'
+    if (-not [System.IO.File]::Exists($srcInit)) {
+        throw "Missing worktree CET harness init.lua: $srcInit"
+    }
+    $gameNorm = Normalize-CpFullDir $GameDir
+    $cetBase = Join-Path (Join-Path (Join-Path (Join-Path $gameNorm 'bin') 'x64') 'plugins') 'cyber_engine_tweaks'
+    $modsDir = Join-Path $cetBase 'mods'
+    if (-not [System.IO.Directory]::Exists($modsDir)) {
+        [System.IO.Directory]::CreateDirectory($modsDir) | Out-Null
+    }
+    $modsDirNorm = Normalize-CpFullDir $modsDir
+    $dstDir = Normalize-CpFullDir (Join-Path $modsDirNorm $ActiveCetModName)
+    $dstParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($dstDir))
+    if (-not $dstParent.Equals($modsDirNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path safety violation: '$dstDir' is not a direct child of '$modsDirNorm'."
+    }
+    if (Test-CpIsReparsePoint -Path $dstDir) {
+        throw "Path safety violation: '$dstDir' is a ReparsePoint."
+    }
+
+    # Purge sibling Edgerunners207*Dev directories (never touch non-Edgerunners CET mods)
+    foreach ($d in @(Get-ChildItem -LiteralPath $modsDirNorm -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ($d.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$' -and (-not $d.Name.Equals($ActiveCetModName, [System.StringComparison]::OrdinalIgnoreCase))) {
+            $dNorm = Normalize-CpFullDir $d.FullName
+            $dParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($dNorm))
+            if ($dParent.Equals($modsDirNorm, [System.StringComparison]::OrdinalIgnoreCase) -and (-not (Test-CpIsReparsePoint -Path $dNorm))) {
+                $null = Remove-CpDirectoryWithRetry -Path $dNorm -MaxAttempts 6 -DelayMs 300
+            }
+        }
+    }
+
+    # Purge any leaked _cpdevkit_introskip_cetstash_* folders next to mods\
+    $cetBaseNorm = Normalize-CpFullDir $cetBase
+    foreach ($sd in @(Get-ChildItem -LiteralPath $cetBaseNorm -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ($sd.Name -match '^_cpdevkit_introskip_cetstash_') {
+            $sdNorm = Normalize-CpFullDir $sd.FullName
+            $sdParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($sdNorm))
+            if ($sdParent.Equals($cetBaseNorm, [System.StringComparison]::OrdinalIgnoreCase) -and (-not (Test-CpIsReparsePoint -Path $sdNorm))) {
+                $null = Remove-CpDirectoryWithRetry -Path $sdNorm -MaxAttempts 5 -DelayMs 250
+            }
+        }
+    }
+
+    if (-not [System.IO.Directory]::Exists($dstDir)) {
+        [System.IO.Directory]::CreateDirectory($dstDir) | Out-Null
+    }
+    foreach ($luaName in @('init.lua', 'scenarios.lua')) {
+        $srcFile = Join-Path $srcNorm $luaName
+        if ([System.IO.File]::Exists($srcFile)) {
+            $dstFile = Join-Path $dstDir $luaName
+            $tmpFile = "{0}.tmp.{1}.{2}" -f $dstFile, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+            [System.IO.File]::Copy($srcFile, $tmpFile, $true)
+            try {
+                if ([System.IO.File]::Exists($dstFile)) {
+                    [System.IO.File]::Replace($tmpFile, $dstFile, [NullString]::Value)
+                } else {
+                    [System.IO.File]::Move($tmpFile, $dstFile)
+                }
+            } finally {
+                if ([System.IO.File]::Exists($tmpFile)) {
+                    try { [System.IO.File]::Delete($tmpFile) } catch {}
+                }
+            }
+        }
+    }
+    foreach ($rpcName in @('gitl_cmd.json', 'gitl_result.json', 'gitl_ready.json', 'gitl_req.json', 'gitl_res.json', 'gitl_screenshot_req.json', 'gitl_screenshot_ack.json', 'gitl_input_req.json', 'gitl_input_ack.json')) {
+        $rpcPath = Join-Path $dstDir $rpcName
+        if ([System.IO.File]::Exists($rpcPath)) {
+            Remove-CpFileWithRetry -Path $rpcPath
+        }
+    }
+    return $dstDir
+}
+
+function Remove-CpAllDevCetHarnesses {
+    param(
+        [Parameter(Mandatory = $true)][string]$GameDir,
+        [string]$ArchiveLogsToDir = '',
+        [string]$BrokerRoot = '',
+        [string]$GameProcessName = 'Cyberpunk2077',
+        [int]$IgnoreServerPid = 0
+    )
+    $purged = New-Object System.Collections.Generic.List[string]
+    $stashesPurged = New-Object System.Collections.Generic.List[string]
+    $archivedLogs = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+
+    $running = @(Get-Process -Name $GameProcessName -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $msg = "Skipping Edgerunners207*Dev purge: process '$GameProcessName' is still running (PID $($running[0].Id))."
+        Write-Warning $msg
+        $warnings.Add($msg) | Out-Null
+        return [ordered]@{
+            Purged        = @()
+            StashesPurged = @()
+            ArchivedLogs  = @()
+            Skipped       = $true
+            Reason        = 'GameRunning'
+            Warnings      = @($warnings)
+        }
+    }
+
+    $wsStatus = Get-CpWarmSessionStatus -BrokerRoot $BrokerRoot
+    if ($wsStatus.isLive) {
+        $liveServerPid = [int](Get-CpJsonProp $wsStatus.session 'serverPid' 0)
+        if ($IgnoreServerPid -le 0 -or $liveServerPid -ne $IgnoreServerPid) {
+            $msg = "Skipping Edgerunners207*Dev purge: warm GITL session is live (serverPid=$liveServerPid)."
+            Write-Warning $msg
+            $warnings.Add($msg) | Out-Null
+            return [ordered]@{
+                Purged        = @()
+                StashesPurged = @()
+                ArchivedLogs  = @()
+                Skipped       = $true
+                Reason        = 'WarmSessionLive'
+                Warnings      = @($warnings)
+            }
+        }
+    }
+
+    $gameNorm = Normalize-CpFullDir $GameDir
+    $cetBase = Join-Path (Join-Path (Join-Path (Join-Path $gameNorm 'bin') 'x64') 'plugins') 'cyber_engine_tweaks'
+    $modsDir = Join-Path $cetBase 'mods'
+
+    if ([System.IO.Directory]::Exists($modsDir)) {
+        $modsDirNorm = Normalize-CpFullDir $modsDir
+        foreach ($d in @(Get-ChildItem -LiteralPath $modsDirNorm -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($d.Name -notmatch '^Edgerunners207[0-9A-Za-z_]*Dev$') { continue }
+            $dNorm = Normalize-CpFullDir $d.FullName
+            $dParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($dNorm))
+            if (-not $dParent.Equals($modsDirNorm, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (Test-CpIsReparsePoint -Path $dNorm) {
+                $w = "Skipping ReparsePoint dev CET dir: $dNorm"
+                Write-Warning $w
+                $warnings.Add($w) | Out-Null
+                continue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ArchiveLogsToDir)) {
+                try {
+                    if (-not [System.IO.Directory]::Exists($ArchiveLogsToDir)) {
+                        [System.IO.Directory]::CreateDirectory($ArchiveLogsToDir) | Out-Null
+                    }
+                    foreach ($lf in @(Get-ChildItem -LiteralPath $dNorm -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
+                        $dstLog = Join-Path $ArchiveLogsToDir $lf.Name
+                        [System.IO.File]::Copy($lf.FullName, $dstLog, $true)
+                        $archivedLogs.Add($dstLog) | Out-Null
+                    }
+                    $liveDbg = Join-Path $dNorm 'live_debug.txt'
+                    if ([System.IO.File]::Exists($liveDbg)) {
+                        $dstDbg = Join-Path $ArchiveLogsToDir ("{0}_live_debug.txt" -f $d.Name)
+                        [System.IO.File]::Copy($liveDbg, $dstDbg, $true)
+                        $archivedLogs.Add($dstDbg) | Out-Null
+                    }
+                } catch {
+                    $w = "Failed to archive logs from '$dNorm': $($_.Exception.Message)"
+                    Write-Warning $w
+                    $warnings.Add($w) | Out-Null
+                }
+            }
+            if (Remove-CpDirectoryWithRetry -Path $dNorm -MaxAttempts 6 -DelayMs 350) {
+                $purged.Add($d.Name) | Out-Null
+            } else {
+                $w = "Failed to remove dev CET directory '$dNorm' after retries (cp_lock reconcile will backstop)."
+                Write-Warning $w
+                $warnings.Add($w) | Out-Null
+            }
+        }
+    }
+
+    if ([System.IO.Directory]::Exists($cetBase)) {
+        $cetBaseNorm = Normalize-CpFullDir $cetBase
+        foreach ($sd in @(Get-ChildItem -LiteralPath $cetBaseNorm -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($sd.Name -notmatch '^_cpdevkit_introskip_cetstash_') { continue }
+            $sdNorm = Normalize-CpFullDir $sd.FullName
+            $sdParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($sdNorm))
+            if (-not $sdParent.Equals($cetBaseNorm, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (Test-CpIsReparsePoint -Path $sdNorm) { continue }
+            if (Remove-CpDirectoryWithRetry -Path $sdNorm -MaxAttempts 5 -DelayMs 250) {
+                $stashesPurged.Add($sd.Name) | Out-Null
+            } else {
+                $w = "Failed to remove stale CET stash directory '$sdNorm'."
+                Write-Warning $w
+                $warnings.Add($w) | Out-Null
+            }
+        }
+    }
+
+    return [ordered]@{
+        Purged        = @($purged)
+        StashesPurged = @($stashesPurged)
+        ArchivedLogs  = @($archivedLogs)
+        Skipped       = $false
+        Reason        = 'OK'
+        Warnings      = @($warnings)
+    }
+}
+
+function Invoke-CpPruneTestResults {
+    param(
+        [Parameter(Mandatory = $true)][string]$ResultsRoot,
+        [int]$KeepLatestRuns = 10,
+        [string[]]$ProtectDirs = @(),
+        [switch]$DryRun
+    )
+    $deleted = New-Object System.Collections.Generic.List[string]
+    $kept = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $reclaimed = [int64]0
+
+    if ([string]::IsNullOrWhiteSpace($ResultsRoot) -or -not [System.IO.Directory]::Exists($ResultsRoot)) {
+        return [ordered]@{
+            Deleted        = @()
+            Kept           = @()
+            Skipped        = @()
+            ReclaimedBytes = [int64]0
+            DryRun         = [bool]$DryRun
+        }
+    }
+    if (Test-CpIsReparsePoint -Path $ResultsRoot) {
+        Write-Warning "Refusing to prune ReparsePoint ResultsRoot: $ResultsRoot"
+        return [ordered]@{
+            Deleted        = @()
+            Kept           = @()
+            Skipped        = @($ResultsRoot)
+            ReclaimedBytes = [int64]0
+            DryRun         = [bool]$DryRun
+        }
+    }
+
+    $rootNorm = Normalize-CpFullDir $ResultsRoot
+    if ($KeepLatestRuns -lt 0) { $KeepLatestRuns = 0 }
+
+    $protectPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $protectNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pd in @($ProtectDirs)) {
+        if ([string]::IsNullOrWhiteSpace($pd)) { continue }
+        try { $protectPaths.Add((Normalize-CpFullDir $pd)) | Out-Null } catch {}
+        $leaf = [System.IO.Path]::GetFileName($pd.TrimEnd('\', '/'))
+        if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+            $protectNames.Add($leaf) | Out-Null
+        }
+    }
+
+    $runDirRegex = '^20\d{6}_\d{6}(?:_[A-Za-z0-9]+)*$'
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-ChildItem -LiteralPath $rootNorm -Directory -Force -ErrorAction SilentlyContinue)) {
+        $dNorm = Normalize-CpFullDir $d.FullName
+        $dParent = Normalize-CpFullDir ([System.IO.Path]::GetDirectoryName($dNorm))
+        if (-not $dParent.Equals($rootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $skipped.Add($d.Name) | Out-Null
+            continue
+        }
+        if (Test-CpIsReparsePoint -Path $dNorm) {
+            $skipped.Add($d.Name) | Out-Null
+            continue
+        }
+        if ($d.Name -notmatch $runDirRegex) {
+            $skipped.Add($d.Name) | Out-Null
+            continue
+        }
+        $candidates.Add($d) | Out-Null
+    }
+
+    $sorted = @($candidates | Sort-Object -Property @(
+        @{ Expression = { $_.CreationTimeUtc }; Descending = $true },
+        @{ Expression = { $_.Name }; Descending = $true }
+    ))
+
+    $keptCount = 0
+    foreach ($d in $sorted) {
+        $dNorm = Normalize-CpFullDir $d.FullName
+        $isProtected = $protectPaths.Contains($dNorm) -or $protectNames.Contains($d.Name)
+        if ($isProtected) {
+            $kept.Add($d.Name) | Out-Null
+            continue
+        }
+        if ($keptCount -lt $KeepLatestRuns) {
+            $keptCount++
+            $kept.Add($d.Name) | Out-Null
+            continue
+        }
+        if (Test-CpHasNestedReparsePoint -RootDir $dNorm) {
+            Write-Warning "Skipping test_results dir containing nested ReparsePoint: $dNorm"
+            $skipped.Add($d.Name) | Out-Null
+            continue
+        }
+        $dirBytes = [int64]0
+        try {
+            foreach ($f in [System.IO.Directory]::GetFiles($dNorm, '*', [System.IO.SearchOption]::AllDirectories)) {
+                try { $dirBytes += (New-Object System.IO.FileInfo($f)).Length } catch {}
+            }
+        } catch {}
+        if ($DryRun) {
+            $deleted.Add($d.Name) | Out-Null
+            $reclaimed += $dirBytes
+        } else {
+            if (Remove-CpDirectoryWithRetry -Path $dNorm -MaxAttempts 4 -DelayMs 200) {
+                $deleted.Add($d.Name) | Out-Null
+                $reclaimed += $dirBytes
+            } else {
+                $skipped.Add($d.Name) | Out-Null
+            }
+        }
+    }
+
+    return [ordered]@{
+        Deleted        = @($deleted)
+        Kept           = @($kept)
+        Skipped        = @($skipped)
+        ReclaimedBytes = $reclaimed
+        DryRun         = [bool]$DryRun
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Upgrade #1: Single-Lease Warm GITL Session & FIFO File-IPC Helpers
+# ---------------------------------------------------------------------------
+function Test-CpWarmLeaseHeld {
+    $heldRaw = [string]$env:CP_LOCK_HELD_RESOURCES
+    $heldSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not [string]::IsNullOrWhiteSpace($heldRaw)) {
+        foreach ($tok in ($heldRaw -split '[,;\s]+')) {
+            $t = $tok.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($t)) { $heldSet.Add($t) | Out-Null }
+        }
+    }
+    $required = @('game_runtime', 'desktop_ui', 'gpu_exclusive')
+    $missing = @()
+    foreach ($r in $required) {
+        if (-not $heldSet.Contains($r)) { $missing += $r }
+    }
+    if ($missing.Count -gt 0) {
+        throw ("-WarmServe must run inside an active cp_lock.ps1 gitl_live_test lease (missing CP_LOCK_HELD_RESOURCES: {0}). Wrap with: .\tools\cp_lock.ps1 run -LockProfile gitl_live_test -AcquireTimeoutSeconds 600 -MaxRunSeconds 900 -Command powershell.exe ..." -f ($missing -join ', '))
+    }
+    return $true
+}
+
+function Get-CpWorktreeModStat {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorktreeRoot,
+        [Parameter(Mandatory = $true)][string]$ModFolderName,
+        [string]$ArchivePrefix = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($ArchivePrefix)) { $ArchivePrefix = $ModFolderName }
+    $wtNorm = Normalize-CpFullDir $WorktreeRoot
+    $fileCount = 0
+    $maxWriteTicks = [int64]0
+    $totalBytes = [int64]0
+
+    foreach ($subDir in @(
+        (Join-Path (Join-Path (Join-Path $wtNorm 'r6') 'scripts') $ModFolderName),
+        (Join-Path (Join-Path (Join-Path $wtNorm 'r6') 'tweaks') $ModFolderName)
+    )) {
+        if ([System.IO.Directory]::Exists($subDir)) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $subDir -Recurse -File -ErrorAction SilentlyContinue)) {
+                $fileCount++
+                $totalBytes += [int64]$f.Length
+                $wt = [int64]$f.LastWriteTimeUtc.Ticks
+                if ($wt -gt $maxWriteTicks) { $maxWriteTicks = $wt }
+            }
+        }
+    }
+
+    $archDir = Join-Path (Join-Path (Join-Path $wtNorm 'archive') 'pc') 'mod'
+    if ([System.IO.Directory]::Exists($archDir)) {
+        foreach ($pat in @(($ArchivePrefix + '*.archive'), ($ArchivePrefix + '*.xl'))) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $archDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+                $fileCount++
+                $totalBytes += [int64]$f.Length
+                $wt = [int64]$f.LastWriteTimeUtc.Ticks
+                if ($wt -gt $maxWriteTicks) { $maxWriteTicks = $wt }
+            }
+        }
+    }
+
+    return [ordered]@{
+        fileCount        = $fileCount
+        maxWriteUtcTicks = $maxWriteTicks
+        totalBytes       = $totalBytes
+    }
+}
+
+function Test-CpWorktreeModStatChanged {
+    param(
+        [object]$BootStat,
+        [object]$CurrentStat
+    )
+    if ($null -eq $BootStat -or $null -eq $CurrentStat) { return $false }
+    $bCount = [int](Get-CpJsonProp $BootStat 'fileCount' 0)
+    $bTicks = [int64](Get-CpJsonProp $BootStat 'maxWriteUtcTicks' 0)
+    $bBytes = [int64](Get-CpJsonProp $BootStat 'totalBytes' 0)
+    $cCount = [int](Get-CpJsonProp $CurrentStat 'fileCount' 0)
+    $cTicks = [int64](Get-CpJsonProp $CurrentStat 'maxWriteUtcTicks' 0)
+    $cBytes = [int64](Get-CpJsonProp $CurrentStat 'totalBytes' 0)
+    return ($bCount -ne $cCount) -or ($bTicks -ne $cTicks) -or ($bBytes -ne $cBytes)
+}
+
+function Write-CpWarmSessionRecord {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$SessionData,
+        [string]$BrokerRoot = ''
+    )
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    $payload = [ordered]@{ schemaVersion = 1 }
+    foreach ($k in $SessionData.Keys) {
+        if ($k -ne 'schemaVersion') {
+            $payload[$k] = $SessionData[$k]
+        }
+    }
+    Write-CpJsonAtomic -Path $bp.WarmSessionPath -Object $payload -Depth 8
+}
+
+function Remove-CpWarmSessionRecord {
+    param([string]$BrokerRoot = '')
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    if ([System.IO.File]::Exists($bp.WarmSessionPath)) {
+        Remove-CpFileWithRetry -Path $bp.WarmSessionPath
+    }
+}
+
+function Clear-CpWarmIpcDir {
+    param([string]$BrokerRoot = '')
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    if ([System.IO.Directory]::Exists($bp.WarmIpcDir)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $bp.WarmIpcDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            Remove-CpFileWithRetry -Path $f.FullName
+        }
+    }
+}
+
+function Read-CpNextWarmRequest {
+    param([string]$BrokerRoot = '')
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    if (-not [System.IO.Directory]::Exists($bp.WarmIpcDir)) { return $null }
+    $files = @(Get-ChildItem -LiteralPath $bp.WarmIpcDir -Filter 'req_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    foreach ($f in $files) {
+        if ($f.Name -like '*.tmp.*') { continue }
+        try {
+            $raw = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
+            $obj = $raw | ConvertFrom-Json
+            Remove-CpFileWithRetry -Path $f.FullName
+            return $obj
+        } catch {
+            # Transient write or corrupt file: remove if unreadable after brief retry
+            Start-Sleep -Milliseconds 60
+            try {
+                $raw2 = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
+                $obj2 = $raw2 | ConvertFrom-Json
+                Remove-CpFileWithRetry -Path $f.FullName
+                return $obj2
+            } catch {
+                Remove-CpFileWithRetry -Path $f.FullName
+            }
+        }
+    }
+    return $null
+}
+
+function Write-CpWarmResponse {
+    param(
+        [Parameter(Mandatory = $true)][string]$RequestId,
+        [Parameter(Mandatory = $true)][object]$ResponseObj,
+        [string]$BrokerRoot = ''
+    )
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    if (-not [System.IO.Directory]::Exists($bp.WarmIpcDir)) {
+        [System.IO.Directory]::CreateDirectory($bp.WarmIpcDir) | Out-Null
+    }
+    $resPath = Join-Path $bp.WarmIpcDir ("res_{0}.json" -f $RequestId)
+    Write-CpJsonAtomic -Path $resPath -Object $ResponseObj -Depth 12
+}
+
+function Send-CpWarmRequest {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoName,
+        [Parameter(Mandatory = $true)][ValidateSet('run', 'stop')][string]$Action,
+        [hashtable]$Payload = @{},
+        [string]$BrokerRoot = '',
+        [int]$WaitTimeoutSec = 300
+    )
+    $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
+    if ([System.IO.File]::Exists($bp.HumanPausePath)) {
+        return [ordered]@{
+            ExitCode = 20
+            Error    = ("Blocked by HUMAN_PAUSE ({0})." -f $bp.HumanPausePath)
+            Response = $null
+        }
+    }
+
+    $st = Get-CpWarmSessionStatus -BrokerRoot $BrokerRoot -RepoName $RepoName
+    if (-not $st.exists -or -not $st.isLive) {
+        return [ordered]@{
+            ExitCode = 1
+            Error    = ("No live warm GITL session found at '{0}'. Start one with -WarmServe inside cp_lock.ps1 run -LockProfile gitl_live_test." -f $bp.WarmSessionPath)
+            Response = $null
+        }
+    }
+    if (-not $st.repoMatches) {
+        $activeRepo = [string](Get-CpJsonProp $st.session 'repoName' '')
+        return [ordered]@{
+            ExitCode = 1
+            Error    = ("Warm GITL session belongs to repo '{0}', not '{1}'. Stop it with -StopWarm first." -f $activeRepo, $RepoName)
+            Response = $null
+        }
+    }
+    if ($Action -eq 'run' -and -not $st.gameAlive) {
+        return [ordered]@{
+            ExitCode = 1
+            Error    = 'Warm GITL session server is alive, but Cyberpunk2077 game process is not running.'
+            Response = $null
+        }
+    }
+
+    if (-not [System.IO.Directory]::Exists($bp.WarmIpcDir)) {
+        [System.IO.Directory]::CreateDirectory($bp.WarmIpcDir) | Out-Null
+    }
+
+    $nowTicks = [int64][DateTime]::UtcNow.Ticks
+    $guid8 = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $reqId = ("{0:D20}_{1}_{2}" -f $nowTicks, $PID, $guid8)
+    $reqPath = Join-Path $bp.WarmIpcDir ("req_{0}.json" -f $reqId)
+    $resPath = Join-Path $bp.WarmIpcDir ("res_{0}.json" -f $reqId)
+
+    $reqObj = [ordered]@{
+        schemaVersion       = 1
+        reqId               = $reqId
+        action              = $Action
+        repoName            = $RepoName
+        clientPid           = $PID
+        clientStartUtcTicks = (Get-CpProcessCreationTicks -TargetPid $PID)
+        createdUtcTicks     = $nowTicks
+        payload             = $Payload
+    }
+    Write-CpJsonAtomic -Path $reqPath -Object $reqObj -Depth 10
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $effWait = [Math]::Max(5, $WaitTimeoutSec)
+    while ($sw.Elapsed.TotalSeconds -lt $effWait) {
+        if ([System.IO.File]::Exists($resPath)) {
+            $resObj = $null
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                try {
+                    $resObj = Get-Content -LiteralPath $resPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 60
+                }
+            }
+            Remove-CpFileWithRetry -Path $resPath
+            if ($null -eq $resObj) {
+                return [ordered]@{ ExitCode = 1; Error = 'Failed to parse warm IPC response JSON.'; Response = $null }
+            }
+            $rc = [int](Get-CpJsonProp $resObj 'exitCode' 0)
+            $errMsg = [string](Get-CpJsonProp $resObj 'error' '')
+            return [ordered]@{ ExitCode = $rc; Error = $errMsg; Response = $resObj }
+        }
+        if ([System.IO.File]::Exists($bp.HumanPausePath)) {
+            Remove-CpFileWithRetry -Path $reqPath
+            return [ordered]@{
+                ExitCode = 20
+                Error    = ("Blocked by HUMAN_PAUSE ({0}) while waiting for warm response." -f $bp.HumanPausePath)
+                Response = $null
+            }
+        }
+        $curSt = Get-CpWarmSessionStatus -BrokerRoot $BrokerRoot -RepoName $RepoName
+        if (-not $curSt.isLive) {
+            if ([System.IO.File]::Exists($resPath)) { continue }
+            Remove-CpFileWithRetry -Path $reqPath
+            if ($Action -eq 'stop') {
+                return [ordered]@{ ExitCode = 0; Error = ''; Response = [pscustomobject]@{ ok = $true; exitCode = 0; stopped = $true } }
+            }
+            return [ordered]@{ ExitCode = 1; Error = 'Warm GITL server exited before completing request.'; Response = $null }
+        }
+        Start-Sleep -Milliseconds 150
+    }
+
+    Remove-CpFileWithRetry -Path $reqPath
+    return [ordered]@{
+        ExitCode = 1
+        Error    = ("Timed out after {0}s waiting for warm GITL response (reqId={1})." -f $effWait, $reqId)
+        Response = $null
+    }
+}
+
+function Invoke-CpSwapWarmSaveFixture {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [Parameter(Mandatory = $true)][string]$SavedGamesDir,
+        [Parameter(Mandatory = $true)][string]$FixtureSourceDir,
+        [Parameter(Mandatory = $true)][string]$CurrentSlotName,
+        [int]$MinSlotNum = 900,
+        [int]$MaxSlotNum = 999,
+        [string[]]$CopyFilesOnly = @()
+    )
+    if (-not [System.IO.File]::Exists($JournalPath)) {
+        throw "Cannot swap warm save fixture: active_save_journal.json missing at '$JournalPath'."
+    }
+    if (-not [System.IO.Directory]::Exists($FixtureSourceDir)) {
+        throw "Cannot swap warm save fixture: source dir missing at '$FixtureSourceDir'."
+    }
+    $savedNorm = Normalize-CpFullDir $SavedGamesDir
+    $oldSlotDir = Normalize-CpFullDir (Join-Path $savedNorm $CurrentSlotName)
+    $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $schema = [int](Get-CpJsonProp $jObj 'schemaVersion' 0)
+    if ($null -eq $jObj -or $schema -ne 1) {
+        throw "Cannot swap warm save fixture: invalid journal schemaVersion ($schema)."
+    }
+
+    # Find a brand-new unused ManualSave-9yy slot (never overwrite CurrentSlotName in place)
+    $newSlotName = ''
+    $newSlotDir = ''
+    for ($n = $MinSlotNum; $n -le $MaxSlotNum; $n++) {
+        $candName = "ManualSave-$n"
+        if ($candName.Equals($CurrentSlotName, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $candDir = Normalize-CpFullDir (Join-Path $savedNorm $candName)
+        if (-not [System.IO.Directory]::Exists($candDir)) {
+            $newSlotName = $candName
+            $newSlotDir = $candDir
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($newSlotName)) {
+        throw "No free ManualSave-${MinSlotNum}..${MaxSlotNum} slot available for warm fixture swap."
+    }
+
+    [System.IO.Directory]::CreateDirectory($newSlotDir) | Out-Null
+    try {
+        if ($CopyFilesOnly.Count -gt 0) {
+            foreach ($fn in $CopyFilesOnly) {
+                $srcF = Join-Path $FixtureSourceDir $fn
+                if ([System.IO.File]::Exists($srcF)) {
+                    [System.IO.File]::Copy($srcF, (Join-Path $newSlotDir $fn), $true)
+                }
+            }
+        } else {
+            Copy-Item -Path (Join-Path $FixtureSourceDir '*') -Destination $newSlotDir -Recurse -Force
+        }
+    } catch {
+        $null = Remove-CpDirectoryWithRetry -Path $newSlotDir -MaxAttempts 3 -DelayMs 150
+        throw
+    }
+
+    $preVol = @(Get-CpJsonProp $jObj 'preExistingVolatileSaves' @())
+    $baseJournal = [ordered]@{
+        schemaVersion            = 1
+        runId                    = [string](Get-CpJsonProp $jObj 'runId' '')
+        savedGamesDir            = [string](Get-CpJsonProp $jObj 'savedGamesDir' $savedNorm)
+        stagedSlotName           = $newSlotName
+        stagedSlotDir            = $newSlotDir
+        stagedSlotDirs           = @($oldSlotDir, $newSlotDir)
+        preExistingVolatileSaves = $preVol
+        backupZipPath            = [string](Get-CpJsonProp $jObj 'backupZipPath' '')
+        runStartUtcTicks         = [int64](Get-CpJsonProp $jObj 'runStartUtcTicks' 0)
+        runMaxEndUtcTicks        = [int64](Get-CpJsonProp $jObj 'runMaxEndUtcTicks' 0)
+    }
+    # Step 1: atomically commit journal referencing both old and new slots (crash-safe window)
+    Write-CpJsonAtomic -Path $JournalPath -Object $baseJournal -Depth 6
+
+    # Step 2: remove old slot dir and narrow stagedSlotDirs to the new slot
+    $oldRemoved = $true
+    if ([System.IO.Directory]::Exists($oldSlotDir)) {
+        $oldRemoved = Remove-CpDirectoryWithRetry -Path $oldSlotDir -MaxAttempts 5 -DelayMs 250
+    }
+    if ($oldRemoved) {
+        $baseJournal['stagedSlotDirs'] = @($newSlotDir)
+        Write-CpJsonAtomic -Path $JournalPath -Object $baseJournal -Depth 6
+    }
+
+    return [ordered]@{
+        OldSlotName = $CurrentSlotName
+        OldSlotDir  = $oldSlotDir
+        NewSlotName = $newSlotName
+        NewSlotDir  = $newSlotDir
+        OldRemoved  = $oldRemoved
+    }
+}
+
+function Add-CpWarmPrestagedFixtures {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [Parameter(Mandatory = $true)][string]$SavedGamesDir,
+        [Parameter(Mandatory = $true)][string]$FixturesRoot,
+        [Parameter(Mandatory = $true)][string]$PrimaryFixtureName,
+        [Parameter(Mandatory = $true)][string]$PrimarySlotName,
+        [int]$MinSlotNum = 900,
+        [int]$MaxSlotNum = 999,
+        [int]$MaxExtraFixtures = 9,
+        [string[]]$CopyFilesOnly = @()
+    )
+    $fixtureMap = [ordered]@{}
+    $fixtureMap[$PrimaryFixtureName] = $PrimarySlotName
+    if ([string]::IsNullOrWhiteSpace($FixturesRoot) -or -not [System.IO.Directory]::Exists($FixturesRoot)) {
+        return $fixtureMap
+    }
+    if (-not [System.IO.File]::Exists($JournalPath)) {
+        return $fixtureMap
+    }
+
+    $savedNorm = Normalize-CpFullDir $SavedGamesDir
+    $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $schema = [int](Get-CpJsonProp $jObj 'schemaVersion' 0)
+    if ($null -eq $jObj -or $schema -ne 1) { return $fixtureMap }
+
+    $stagedDirs = New-Object System.Collections.Generic.List[string]
+    $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $primarySlotDir = Normalize-CpFullDir (Join-Path $savedNorm $PrimarySlotName)
+    if ($seenDirs.Add($primarySlotDir)) { $stagedDirs.Add($primarySlotDir) | Out-Null }
+    foreach ($ex in @(Get-CpJsonProp $jObj 'stagedSlotDirs' @())) {
+        $es = [string]$ex
+        if (-not [string]::IsNullOrWhiteSpace($es)) {
+            $en = Normalize-CpFullDir $es
+            if ($seenDirs.Add($en)) { $stagedDirs.Add($en) | Out-Null }
+        }
+    }
+
+    $planned = New-Object System.Collections.Generic.List[object]
+    $extraCount = 0
+    foreach ($fd in @(Get-ChildItem -LiteralPath $FixturesRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($extraCount -ge $MaxExtraFixtures) { break }
+        if ($fd.Name.Equals($PrimaryFixtureName, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not [System.IO.File]::Exists((Join-Path $fd.FullName 'metadata.9.json'))) { continue }
+        if (-not [System.IO.File]::Exists((Join-Path $fd.FullName 'sav.dat'))) { continue }
+
+        $allocName = ''
+        $allocDir = ''
+        for ($n = $MinSlotNum; $n -le $MaxSlotNum; $n++) {
+            $candName = "ManualSave-$n"
+            $candDir = Normalize-CpFullDir (Join-Path $savedNorm $candName)
+            if ((-not [System.IO.Directory]::Exists($candDir)) -and (-not $seenDirs.Contains($candDir))) {
+                $allocName = $candName
+                $allocDir = $candDir
+                break
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($allocName)) { break }
+        $seenDirs.Add($allocDir) | Out-Null
+        $stagedDirs.Add($allocDir) | Out-Null
+        $planned.Add(@{ Name = $fd.Name; SrcDir = $fd.FullName; SlotName = $allocName; SlotDir = $allocDir }) | Out-Null
+        $extraCount++
+    }
+
+    if ($planned.Count -eq 0) {
+        return $fixtureMap
+    }
+
+    # Commit journal BEFORE copying sibling fixtures (crash-safe)
+    $updatedJournal = [ordered]@{
+        schemaVersion            = 1
+        runId                    = [string](Get-CpJsonProp $jObj 'runId' '')
+        savedGamesDir            = [string](Get-CpJsonProp $jObj 'savedGamesDir' $savedNorm)
+        stagedSlotName           = [string](Get-CpJsonProp $jObj 'stagedSlotName' $PrimarySlotName)
+        stagedSlotDir            = [string](Get-CpJsonProp $jObj 'stagedSlotDir' $primarySlotDir)
+        stagedSlotDirs           = @($stagedDirs.ToArray())
+        preExistingVolatileSaves = @(Get-CpJsonProp $jObj 'preExistingVolatileSaves' @())
+        backupZipPath            = [string](Get-CpJsonProp $jObj 'backupZipPath' '')
+        runStartUtcTicks         = [int64](Get-CpJsonProp $jObj 'runStartUtcTicks' 0)
+        runMaxEndUtcTicks        = [int64](Get-CpJsonProp $jObj 'runMaxEndUtcTicks' 0)
+    }
+    Write-CpJsonAtomic -Path $JournalPath -Object $updatedJournal -Depth 6
+
+    foreach ($plItem in $planned) {
+        [System.IO.Directory]::CreateDirectory($plItem.SlotDir) | Out-Null
+        if (@($CopyFilesOnly).Count -gt 0) {
+            foreach ($fn in $CopyFilesOnly) {
+                $srcF = Join-Path $plItem.SrcDir $fn
+                if ([System.IO.File]::Exists($srcF)) {
+                    [System.IO.File]::Copy($srcF, (Join-Path $plItem.SlotDir $fn), $true)
+                }
+            }
+        } else {
+            Copy-Item -Path (Join-Path $plItem.SrcDir '*') -Destination $plItem.SlotDir -Recurse -Force
+        }
+        $fixtureMap[$plItem.Name] = $plItem.SlotName
+    }
+
+    return $fixtureMap
+}
+
 Export-ModuleMember -Function @(
     'Resolve-CpBrokerPaths',
     'Remove-CpFileWithRetry',
+    'Remove-CpDirectoryWithRetry',
     'Write-CpJsonAtomic',
+    'Get-CpProcessCreationTicks',
+    'Test-CpProcessAliveExact',
     'Write-CpManagedGameRecord',
+    'Update-CpManagedGameHeartbeat',
     'Remove-CpManagedGameRecord',
     'Test-CpManagedGameOwnership',
     'Stop-CpManagedCyberpunkProcess',
@@ -928,5 +1938,20 @@ Export-ModuleMember -Function @(
     'Send-CpKeyPulse',
     'Capture-CpGameWindowPng',
     'Invoke-CpPruneSaveBackups',
-    'Invoke-CpSaveJournalRecovery'
+    'Invoke-CpSaveJournalRecovery',
+    'Get-CpWarmSessionStatus',
+    'Sync-CpExclusiveCetHarness',
+    'Remove-CpAllDevCetHarnesses',
+    'Invoke-CpPruneTestResults',
+    'Test-CpWarmLeaseHeld',
+    'Get-CpWorktreeModStat',
+    'Test-CpWorktreeModStatChanged',
+    'Write-CpWarmSessionRecord',
+    'Remove-CpWarmSessionRecord',
+    'Clear-CpWarmIpcDir',
+    'Read-CpNextWarmRequest',
+    'Write-CpWarmResponse',
+    'Send-CpWarmRequest',
+    'Invoke-CpSwapWarmSaveFixture',
+    'Add-CpWarmPrestagedFixtures'
 )

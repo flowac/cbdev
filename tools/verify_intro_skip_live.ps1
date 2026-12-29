@@ -49,7 +49,7 @@ $CommonModule = Join-Path $PSScriptRoot 'CpGitlCommon.psm1'
 if (-not [System.IO.File]::Exists($CommonModule)) {
     throw "Missing shared module: $CommonModule"
 }
-Import-Module $CommonModule -Force
+Import-Module $CommonModule -DisableNameChecking -Force
 
 if (-not ('CpIntroSkipMouseV1' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -752,29 +752,18 @@ $latestSave = Get-LatestSaveMetadataSummary -SavesDir $SavedGamesDir
 Write-Host ("[verify_intro_skip_live] Latest save: {0} (isModded={1})" -f $latestSave.SaveName, $latestSave.IsModded)
 
 $shouldDisableDevCet = (-not $KeepDevCet) -or $DisableDevCet
-$cetModsDir = Join-Path $GameFull 'bin\x64\plugins\cyber_engine_tweaks\mods'
-$devCetNames = @('Edgerunners2076Dev', 'Edgerunners2078Dev', 'Edgerunners2079Dev')
-$cetStashDir = Join-Path (Split-Path -Parent $cetModsDir) ("_cpdevkit_introskip_cetstash_{0}_{1}" -f $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-$stashedCetMods = New-Object System.Collections.ArrayList
+$purgedDevCetCount = 0
 
 $menuPng     = Join-Path $OutDir 'introskip_main_menu.png'
 $gameplayPng = Join-Path $OutDir 'introskip_gameplay.png'
 
 try {
-    if ($shouldDisableDevCet -and [System.IO.Directory]::Exists($cetModsDir)) {
-        foreach ($modName in $devCetNames) {
-            $srcMod = Join-Path $cetModsDir $modName
-            if ([System.IO.Directory]::Exists($srcMod)) {
-                if (-not [System.IO.Directory]::Exists($cetStashDir)) {
-                    [System.IO.Directory]::CreateDirectory($cetStashDir) | Out-Null
-                }
-                $dstMod = Join-Path $cetStashDir $modName
-                [System.IO.Directory]::Move($srcMod, $dstMod)
-                [void]$stashedCetMods.Add($modName)
-                Write-Host ("[verify_intro_skip_live] Temporarily stashed dev CET harness: {0}" -f $modName)
-            }
-        }
-        if ($stashedCetMods.Count -eq 0) {
+    if ($shouldDisableDevCet) {
+        $purgeRes = Remove-CpAllDevCetHarnesses -GameDir $GameFull -ArchiveLogsToDir $OutDir
+        $purgedDevCetCount = @($purgeRes.Purged).Count
+        if ($purgedDevCetCount -gt 0) {
+            Write-Host ("[verify_intro_skip_live] Purged stale dev CET harness(es): {0}" -f ($purgeRes.Purged -join ', '))
+        } else {
             Write-Host '[verify_intro_skip_live] No dev CET harnesses present in GameDir (clean authentic environment).'
         }
     }
@@ -782,34 +771,17 @@ try {
     if ($TestWithoutSkipStartScreen) {
         $res0 = Invoke-ContinuousSession -SessionName 'launcher_skip_only' -ArgList @('--launcher-skip', '-modded') -MenuPngPath (Join-Path $OutDir 'introskip_main_menu_no_skipstart.png') -GameplayPngPath $gameplayPng -AllowBlockedInputFallback $true
         if (-not $res0.MenuInputBlocked) {
-            Write-Output ("LIVE_VERIFY_OK cold_boot_input_blocked_without_skipstartscreen=false latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} continue_load_s={4} saw_loading={5} load_burst={6}/10 spinner_min_px={7} spinner_max_px={8} spinner_mean_px={9} spinner_stddev={10} spinner_cv_pct={11} spinner_dropouts={12} out_dir={13} main_menu_png={14} gameplay_png={15} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $stashedCetMods.Count, $res0.ColdBootS, $res0.ContinueLoadS, $res0.SawLoadingScreen, $res0.LoadBurstCaptured, $res0.SpinnerMinPx, $res0.SpinnerMaxPx, $res0.SpinnerMeanPx, $res0.SpinnerStdDev, $res0.SpinnerCvPct, $res0.SpinnerDropouts, $OutDir, $res0.MenuPng, $gameplayPng)
+            Write-Output ("LIVE_VERIFY_OK cold_boot_input_blocked_without_skipstartscreen=false latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} continue_load_s={4} saw_loading={5} load_burst={6}/10 spinner_min_px={7} spinner_max_px={8} spinner_mean_px={9} spinner_stddev={10} spinner_cv_pct={11} spinner_dropouts={12} out_dir={13} main_menu_png={14} gameplay_png={15} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $purgedDevCetCount, $res0.ColdBootS, $res0.ContinueLoadS, $res0.SawLoadingScreen, $res0.LoadBurstCaptured, $res0.SpinnerMinPx, $res0.SpinnerMaxPx, $res0.SpinnerMeanPx, $res0.SpinnerStdDev, $res0.SpinnerCvPct, $res0.SpinnerDropouts, $OutDir, $res0.MenuPng, $gameplayPng)
             exit 0
         }
         Start-Sleep -Seconds 3
     }
 
     $res = Invoke-ContinuousSession -SessionName 'with_skipstartscreen_modded' -ArgList @('--launcher-skip', '-skipStartScreen', '-modded') -MenuPngPath $menuPng -GameplayPngPath $gameplayPng -AllowBlockedInputFallback $false
-    Write-Output ("LIVE_VERIFY_OK latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} boot_frames={4} continue_load_s={5} saw_loading={6} load_burst={7}/10 spinner_min_px={8} spinner_max_px={9} spinner_mean_px={10} spinner_stddev={11} spinner_cv_pct={12} spinner_dropouts={13} out_dir={14} main_menu_png={15} gameplay_png={16} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $stashedCetMods.Count, $res.ColdBootS, $res.BootFramesCaptured, $res.ContinueLoadS, $res.SawLoadingScreen, $res.LoadBurstCaptured, $res.SpinnerMinPx, $res.SpinnerMaxPx, $res.SpinnerMeanPx, $res.SpinnerStdDev, $res.SpinnerCvPct, $res.SpinnerDropouts, $OutDir, $menuPng, $gameplayPng)
+    Write-Output ("LIVE_VERIFY_OK latest_save={0} save_is_modded={1} dev_cet_stashed={2} cold_boot_s={3} boot_frames={4} continue_load_s={5} saw_loading={6} load_burst={7}/10 spinner_min_px={8} spinner_max_px={9} spinner_mean_px={10} spinner_stddev={11} spinner_cv_pct={12} spinner_dropouts={13} out_dir={14} main_menu_png={15} gameplay_png={16} new_crashes=0 redscript_errors=0" -f $latestSave.SaveName, $latestSave.IsModded, $purgedDevCetCount, $res.ColdBootS, $res.BootFramesCaptured, $res.ContinueLoadS, $res.SawLoadingScreen, $res.LoadBurstCaptured, $res.SpinnerMinPx, $res.SpinnerMaxPx, $res.SpinnerMeanPx, $res.SpinnerStdDev, $res.SpinnerCvPct, $res.SpinnerDropouts, $OutDir, $menuPng, $gameplayPng)
 } finally {
-    if ($stashedCetMods.Count -gt 0 -and -not $NoRestoreDevCet) {
-        foreach ($modName in $stashedCetMods) {
-            $stashedPath = Join-Path $cetStashDir $modName
-            $origPath = Join-Path $cetModsDir $modName
-            if ([System.IO.Directory]::Exists($stashedPath) -and -not [System.IO.Directory]::Exists($origPath)) {
-                try {
-                    [System.IO.Directory]::Move($stashedPath, $origPath)
-                    Write-Host ("[verify_intro_skip_live] Restored dev CET harness: {0}" -f $modName)
-                } catch {
-                    Write-Warning ("Failed to restore dev CET harness {0} from {1}: {2}" -f $modName, $stashedPath, $_.Exception.Message)
-                }
-            }
-        }
-    }
-    if ([System.IO.Directory]::Exists($cetStashDir)) {
-        $remaining = @(Get-ChildItem -LiteralPath $cetStashDir -ErrorAction SilentlyContinue)
-        if ($remaining.Count -eq 0) {
-            Remove-Item -LiteralPath $cetStashDir -Force -ErrorAction SilentlyContinue
-        }
+    if ($shouldDisableDevCet) {
+        try { $null = Remove-CpAllDevCetHarnesses -GameDir $GameFull } catch {}
     }
 }
 exit 0

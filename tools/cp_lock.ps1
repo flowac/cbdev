@@ -877,6 +877,8 @@ $PauseFilePath  = Join-Path $BrokerRootNorm 'HUMAN_PAUSE'
 $ManagedGamePath = Join-Path $StateDir 'managed_game.json'
 $HumanActivityPath = Join-Path $StateDir 'human_activity.json'
 $LastManagedExitPath = Join-Path $StateDir 'last_managed_exit.json'
+$WarmSessionPath = Join-Path $StateDir 'warm_gitl_session.json'
+$WarmIpcDir = Join-Path $StateDir 'warm_ipc'
 $SaveJournalPath = Join-Path $SavesDir 'active_save_journal.json'
 $VanillaVersionPath = Join-Path (Join-Path $BrokerRootNorm 'vanilla_251_cache') 'version.json'
 
@@ -1025,12 +1027,14 @@ function Test-HumanGameActivity {
     )
     $managedPid = 0
     $managedTicks = [long]0
+    $managedLastAliveTicks = [long]0
     $hasManaged = $false
     if ([System.IO.File]::Exists($ManagedGamePath)) {
         try {
             $mg = Get-Content -Path $ManagedGamePath -Raw | ConvertFrom-Json
             $managedPid = [int](Get-JsonProp $mg 'pid' 0)
             $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
+            $managedLastAliveTicks = [long](Get-JsonProp $mg 'last_alive_utc_ticks' 0)
             if ($managedPid -gt 0 -and $managedTicks -gt 0) {
                 $hasManaged = $true
             }
@@ -1064,11 +1068,13 @@ function Test-HumanGameActivity {
     # 1. Live unmanaged process check (direct Cyberpunk2077.exe, zero REDlauncher dependency)
     $runningProcs = @(Get-Process -Name $GameProcessName -ErrorAction SilentlyContinue)
     $unmanagedPids = New-Object System.Collections.ArrayList
+    $matchedManagedRunning = $false
     $firstUnmPid = 0
     $firstUnmTicks = [long]0
     foreach ($p in $runningProcs) {
         $pTicks = [CpLockNative]::TryGetProcessCreationTicks($p.Id)
         if ($hasManaged -and $p.Id -eq $managedPid -and $pTicks -eq $managedTicks) {
+            $matchedManagedRunning = $true
             continue
         }
         [void]$unmanagedPids.Add([int]$p.Id)
@@ -1120,7 +1126,8 @@ function Test-HumanGameActivity {
     }
 
     # 3. Zero-daemon fallback (catches unobserved human play that ended < CooldownSeconds ago)
-    if ($cooldownTicks -gt 0) {
+    # Skip while a verified managed game process is actively running (single-instance game).
+    if ($cooldownTicks -gt 0 -and (-not $matchedManagedRunning)) {
         $newestSaveTicks = [long]0
         if (($SavedGamesDirExplicit -or ($GameProcessName -ieq 'Cyberpunk2077')) -and -not [string]::IsNullOrWhiteSpace($SavedGamesDir) -and [System.IO.Directory]::Exists($SavedGamesDir)) {
             try {
@@ -1146,7 +1153,8 @@ function Test-HumanGameActivity {
         }
 
         if ($bestTicks -gt 0 -and ($nowTicks - $bestTicks) -lt $cooldownTicks -and $bestTicks -le ($nowTicks + $graceTicks)) {
-            $attributableToManaged = ($managedSettleTicks -gt 0 -and $bestTicks -le ($managedSettleTicks + $graceTicks))
+            $effectiveManagedTicks = [Math]::Max($managedSettleTicks, $managedLastAliveTicks)
+            $attributableToManaged = ($effectiveManagedTicks -gt 0 -and $bestTicks -le ($effectiveManagedTicks + $graceTicks))
             if (-not $attributableToManaged) {
                 $fbUntil = $bestTicks + $cooldownTicks
                 if ($fbUntil -gt $nowTicks) {
@@ -1291,6 +1299,11 @@ if ($Verb -eq 'status') {
         try { $saveJournal = Get-Content -Path $SaveJournalPath -Raw | ConvertFrom-Json } catch {}
     }
 
+    $warmSession = $null
+    if ([System.IO.File]::Exists($WarmSessionPath)) {
+        try { $warmSession = Get-Content -Path $WarmSessionPath -Raw | ConvertFrom-Json } catch {}
+    }
+
     $humanCheck = Test-HumanGameActivity -NoWriteWhenIdle
 
     $statusObj = [ordered]@{
@@ -1305,6 +1318,7 @@ if ($Verb -eq 'status') {
         holders                      = @($holdersList)
         queue                        = $queueMap
         managed_game                 = $managedGame
+        warm_gitl_session            = $warmSession
         active_save_journal          = $saveJournal
     }
 
@@ -1423,7 +1437,8 @@ function Invoke-SaveJournalReplay {
     }
 
     $stagedSlotDir = [string](Get-JsonProp $journal 'stagedSlotDir' '')
-    $normStaged = ''
+    $allStagedDirs = New-Object System.Collections.Generic.List[string]
+    $stagedSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if (-not [string]::IsNullOrWhiteSpace($stagedSlotDir)) {
         $normStaged = Normalize-PathKey $stagedSlotDir
         $stagedParent = Normalize-PathKey ([System.IO.Path]::GetDirectoryName($normStaged))
@@ -1431,6 +1446,22 @@ function Invoke-SaveJournalReplay {
         if (-not $stagedParent.Equals($normExpected, [StringComparison]::OrdinalIgnoreCase) -or ($stagedLeaf -notmatch '^ManualSave-9\d\d$')) {
             [Console]::Error.WriteLine("Save journal stagedSlotDir '$normStaged' is not a direct ManualSave-9xx child of '$normExpected' (fail-closed).")
             return 23
+        }
+        if ($stagedSeen.Add($normStaged)) { $allStagedDirs.Add($normStaged) | Out-Null }
+    }
+    $extraStagedRaw = Get-JsonProp $journal 'stagedSlotDirs' $null
+    if ($null -ne $extraStagedRaw) {
+        foreach ($extraItem in @($extraStagedRaw)) {
+            $extraStr = [string]$extraItem
+            if ([string]::IsNullOrWhiteSpace($extraStr)) { continue }
+            $normExtra = Normalize-PathKey $extraStr
+            $extraParent = Normalize-PathKey ([System.IO.Path]::GetDirectoryName($normExtra))
+            $extraLeaf = [System.IO.Path]::GetFileName($normExtra)
+            if (-not $extraParent.Equals($normExpected, [StringComparison]::OrdinalIgnoreCase) -or ($extraLeaf -notmatch '^ManualSave-9\d\d$')) {
+                [Console]::Error.WriteLine("Save journal stagedSlotDirs entry '$normExtra' is not a direct ManualSave-9xx child of '$normExpected' (fail-closed).")
+                return 23
+            }
+            if ($stagedSeen.Add($normExtra)) { $allStagedDirs.Add($normExtra) | Out-Null }
         }
     }
 
@@ -1568,9 +1599,11 @@ function Invoke-SaveJournalReplay {
             }
         }
 
-        # Step 2: Validation passed. Remove staged slot and post-run volatile saves.
-        if (-not [string]::IsNullOrEmpty($normStaged) -and [System.IO.Directory]::Exists($normStaged)) {
-            Remove-Item -LiteralPath $normStaged -Recurse -Force
+        # Step 2: Validation passed. Remove staged slot(s) and post-run volatile saves.
+        foreach ($sdStaged in $allStagedDirs) {
+            if (-not [string]::IsNullOrEmpty($sdStaged) -and [System.IO.Directory]::Exists($sdStaged)) {
+                Remove-Item -LiteralPath $sdStaged -Recurse -Force
+            }
         }
 
         if ([System.IO.Directory]::Exists($normExpected)) {
@@ -1686,11 +1719,12 @@ function Invoke-PreAcquireReconcile {
                     }
                 }
             }
+            # Write last_managed_exit.json BEFORE deleting managed_game.json (race-free attribution)
+            $nowExitTicks = [DateTime]::UtcNow.Ticks
+            Write-LastManagedExit -ManagedPid $managedPid -StartTimeUtcTicks $managedTicks -RunId $managedRunId -ExitUtcTicks $nowExitTicks -SavesSettledUtcTicks $nowExitTicks
             if ([System.IO.File]::Exists($ManagedGamePath)) {
                 [System.IO.File]::Delete($ManagedGamePath)
             }
-            $nowExitTicks = [DateTime]::UtcNow.Ticks
-            Write-LastManagedExit -ManagedPid $managedPid -StartTimeUtcTicks $managedTicks -RunId $managedRunId -ExitUtcTicks $nowExitTicks -SavesSettledUtcTicks $nowExitTicks
         }
 
         # Confirm 0 running game procs before save replay
@@ -1705,7 +1739,66 @@ function Invoke-PreAcquireReconcile {
             return $replayRc
         }
 
-        # Clean stale CET RPC files only (preserve db.sqlite3, live_debug.txt, config.json, *.log)
+        # Check if a warm GITL session server is still live before purging warm IPC / Edgerunners207*Dev
+        $warmServerLive = $false
+        if ([System.IO.File]::Exists($WarmSessionPath)) {
+            try {
+                $wsObj = Get-Content -Path $WarmSessionPath -Raw | ConvertFrom-Json
+                $wsPid = [int](Get-JsonProp $wsObj 'serverPid' 0)
+                $wsTicks = [long](Get-JsonProp $wsObj 'serverStartUtcTicks' 0)
+                if ($wsPid -gt 0) {
+                    $wsLv = [CpLockNative]::CheckProcessLiveness($wsPid, $wsTicks)
+                    if ($wsLv -eq 'Alive' -or $wsLv -eq 'AliveAccessDenied') {
+                        $warmServerLive = $true
+                    }
+                }
+            } catch {}
+        }
+
+        if (-not $warmServerLive) {
+            if ([System.IO.File]::Exists($WarmSessionPath)) {
+                try { [System.IO.File]::Delete($WarmSessionPath) } catch {}
+            }
+            if ([System.IO.Directory]::Exists($WarmIpcDir)) {
+                foreach ($wf in @(Get-ChildItem -LiteralPath $WarmIpcDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+                    try { [System.IO.File]::Delete($wf.FullName) } catch {}
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($GameDir) -and [System.IO.Directory]::Exists($GameDir)) {
+                $cetBaseReconcile = Join-Path (Join-Path (Join-Path (Join-Path (Normalize-PathKey $GameDir) 'bin') 'x64') 'plugins') 'cyber_engine_tweaks'
+                $cetModsReconcile = Join-Path $cetBaseReconcile 'mods'
+                if ([System.IO.Directory]::Exists($cetModsReconcile)) {
+                    $modsNormRec = Normalize-PathKey $cetModsReconcile
+                    foreach ($cd in @(Get-ChildItem -LiteralPath $modsNormRec -Directory -Force -ErrorAction SilentlyContinue)) {
+                        if ($cd.Name -notmatch '^Edgerunners207[0-9A-Za-z_]*Dev$') { continue }
+                        $cdNorm = Normalize-PathKey $cd.FullName
+                        $cdPar  = Normalize-PathKey ([System.IO.Path]::GetDirectoryName($cdNorm))
+                        if (-not $cdPar.Equals($modsNormRec, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                        try {
+                            $ca = [System.IO.File]::GetAttributes($cdNorm)
+                            if (($ca -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            Remove-Item -LiteralPath $cdNorm -Recurse -Force -ErrorAction SilentlyContinue
+                        } catch {}
+                    }
+                }
+                if ([System.IO.Directory]::Exists($cetBaseReconcile)) {
+                    $baseNormRec = Normalize-PathKey $cetBaseReconcile
+                    foreach ($sd in @(Get-ChildItem -LiteralPath $baseNormRec -Directory -Force -ErrorAction SilentlyContinue)) {
+                        if ($sd.Name -notmatch '^_cpdevkit_introskip_cetstash_') { continue }
+                        $sdNorm = Normalize-PathKey $sd.FullName
+                        $sdPar  = Normalize-PathKey ([System.IO.Path]::GetDirectoryName($sdNorm))
+                        if (-not $sdPar.Equals($baseNormRec, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                        try {
+                            $sa = [System.IO.File]::GetAttributes($sdNorm)
+                            if (($sa -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                            Remove-Item -LiteralPath $sdNorm -Recurse -Force -ErrorAction SilentlyContinue
+                        } catch {}
+                    }
+                }
+            }
+        }
+
+        # Clean stale CET RPC files only for custom/non-Edgerunners207*Dev harness dirs (preserve db.sqlite3, live_debug.txt, config.json, *.log)
         if (-not [string]::IsNullOrWhiteSpace($CetHarnessDir) -and [System.IO.Directory]::Exists($CetHarnessDir)) {
             foreach ($rpcFile in @('gitl_cmd.json', 'gitl_result.json', 'gitl_req.json', 'gitl_res.json', 'gitl_screenshot_req.json', 'gitl_screenshot_ack.json', 'gitl_input_req.json', 'gitl_input_ack.json')) {
                 $fp = Join-Path $CetHarnessDir $rpcFile

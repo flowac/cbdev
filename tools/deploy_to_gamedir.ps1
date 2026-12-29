@@ -29,12 +29,52 @@ param(
     [switch]$Force,
     [switch]$DryRun,
     [switch]$Uninstall,
+    [switch]$IncludeCetDevHarness,
     [string[]]$IncompatibleModNames = @(),
     [switch]$RemoveIncompatibleMods
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (-not ('CpDeployNativeV1' -as [type])) {
+    $deployNativeCs = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CpDeployNativeV1 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+        public long ToTicks() { return ((long)dwHighDateTime << 32) | (uint)dwLowDateTime; }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public static long TryGetProcessCreationTicks(int pid) {
+        if (pid <= 0) return 0;
+        IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+        if (h == IntPtr.Zero) return 0;
+        try {
+            FILETIME ct, et, kt, ut;
+            if (!GetProcessTimes(h, out ct, out et, out kt, out ut)) return 0;
+            return ct.ToTicks();
+        } finally {
+            CloseHandle(h);
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $deployNativeCs -Language CSharp
+}
 
 if ([string]::IsNullOrWhiteSpace($ModFolderName)) {
     throw 'Missing required -ModFolderName parameter.'
@@ -217,6 +257,41 @@ if (-not [System.IO.Directory]::Exists($GameFull)) {
     throw "GameDir does not exist: $GameFull"
 }
 
+function Test-IsReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        if ([System.IO.Directory]::Exists($Path) -or [System.IO.File]::Exists($Path)) {
+            $a = [System.IO.File]::GetAttributes($Path)
+            return (($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        }
+    } catch {}
+    return $false
+}
+
+function Remove-DirectorySafe {
+    param(
+        [string]$ParentDir,
+        [string]$TargetDir,
+        [string]$Label
+    )
+    if (-not [System.IO.Directory]::Exists($TargetDir)) { return $false }
+    Assert-StrictChildDir -ParentDir $ParentDir -ChildDir $TargetDir -Label $Label
+    if (Test-IsReparsePoint -Path $TargetDir) {
+        throw "Path safety violation for ${Label}: '$TargetDir' is a ReparsePoint."
+    }
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop
+            return $true
+        } catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds (150 * $attempt)
+        }
+    }
+    return $false
+}
+
 function Get-DeploySaveDirNewestTicks {
     param([string]$DirPath)
     if ([string]::IsNullOrWhiteSpace($DirPath) -or -not [System.IO.Directory]::Exists($DirPath)) { return [long]0 }
@@ -254,12 +329,14 @@ function Invoke-DeployBrokerGuards {
 
     $managedPid = 0
     $managedTicks = [long]0
+    $managedLastAliveTicks = [long]0
     $hasManaged = $false
     if ([System.IO.File]::Exists($mgPath)) {
         try {
             $mg = Get-Content -LiteralPath $mgPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $managedPid = [int](Get-JsonProp $mg 'pid' 0)
             $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
+            $managedLastAliveTicks = [long](Get-JsonProp $mg 'last_alive_utc_ticks' 0)
             if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
         } catch {}
     }
@@ -278,9 +355,12 @@ function Invoke-DeployBrokerGuards {
     if ($runningGame.Count -gt 0) {
         $unmProc = $null
         foreach ($p in $runningGame) {
-            $pTicks = [long]0
-            try { $pTicks = $p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
-            if (-not ($hasManaged -and $p.Id -eq $managedPid -and $pTicks -eq $managedTicks)) {
+            $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks([int]$p.Id)
+            $isManagedMatch = $hasManaged -and ($p.Id -eq $managedPid) -and ($pTicks -eq $managedTicks -or $pTicks -eq 0)
+            if (-not $isManagedMatch) {
+                if ($pTicks -le 0) {
+                    try { $pTicks = $p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+                }
                 $unmProc = @{ Id = [int]$p.Id; Ticks = $pTicks }
                 break
             }
@@ -340,7 +420,8 @@ function Invoke-DeployBrokerGuards {
             } catch {}
 
             if ($newestSaveTicks -gt 0 -and ($nowTicks - $newestSaveTicks) -lt $cooldownTicks -and $newestSaveTicks -le ($nowTicks + $graceTicks)) {
-                $attributable = ($managedSettleTicks -gt 0 -and $newestSaveTicks -le ($managedSettleTicks + $graceTicks))
+                $effectiveManagedTicks = [Math]::Max($managedSettleTicks, $managedLastAliveTicks)
+                $attributable = ($effectiveManagedTicks -gt 0 -and $newestSaveTicks -le ($effectiveManagedTicks + $graceTicks))
                 if (-not $attributable) {
                     $fbUntil = $newestSaveTicks + $cooldownTicks
                     if ($fbUntil -gt $nowTicks) {
@@ -397,10 +478,7 @@ if ($Uninstall) {
         }
     }
     if ([System.IO.Directory]::Exists($DstCetDir)) {
-        foreach ($cfName in @('init.lua', 'scenarios.lua')) {
-            $cfFull = Join-Path $DstCetDir $cfName
-            if ([System.IO.File]::Exists($cfFull)) { [void]$removeTargets.Add(@{ Kind = 'File'; Path = $cfFull }) }
-        }
+        [void]$removeTargets.Add(@{ Kind = 'CetDir'; Path = $DstCetDir })
     }
     if ([System.IO.File]::Exists($markerPath)) {
         [void]$removeTargets.Add(@{ Kind = 'File'; Path = $markerPath })
@@ -427,18 +505,15 @@ if ($Uninstall) {
                 [System.IO.Directory]::Delete($t.Path, $true)
                 $removedCount++
             }
+        } elseif ($t.Kind -eq 'CetDir') {
+            if (Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $t.Path -Label 'CET mods') {
+                $removedCount++
+            }
         } else {
             if ([System.IO.File]::Exists($t.Path)) {
                 [System.IO.File]::Delete($t.Path)
                 $removedCount++
             }
-        }
-    }
-    if ([System.IO.Directory]::Exists($DstCetDir)) {
-        $remainingCet = @(Get-ChildItem -LiteralPath $DstCetDir -Force -ErrorAction SilentlyContinue)
-        if ($remainingCet.Count -eq 0) {
-            [System.IO.Directory]::Delete($DstCetDir, $false)
-            $removedCount++
         }
     }
     Write-Output "UNINSTALL_OK mod=$ModFolderName removed=$removedCount"
@@ -479,14 +554,7 @@ foreach ($incompatMod in $NormalizedIncompat) {
     }
 
     $incompatCetDir = Join-Path $DstCetParent ($incompatMod + 'Dev')
-    if ([System.IO.Directory]::Exists($incompatCetDir)) {
-        foreach ($cetScript in @('init.lua', 'scenarios.lua')) {
-            $cfp = Join-Path $incompatCetDir $cetScript
-            if ([System.IO.File]::Exists($cfp)) {
-                [void]$incompatCetFiles.Add($cfp)
-            }
-        }
-    }
+    $hasIncompatCetDir = [System.IO.Directory]::Exists($incompatCetDir)
 
     if ([System.IO.Directory]::Exists($DstArchiveDir)) {
         foreach ($pat in @(($incompatMod + '*.archive'), ($incompatMod + '*.xl'))) {
@@ -497,10 +565,10 @@ foreach ($incompatMod in $NormalizedIncompat) {
         }
     }
 
-    if ($incompatDirs.Count -gt 0 -or $incompatFiles.Count -gt 0 -or $incompatCetFiles.Count -gt 0 -or $hasIncompatMarker) {
+    if ($incompatDirs.Count -gt 0 -or $incompatFiles.Count -gt 0 -or $hasIncompatCetDir -or $hasIncompatMarker) {
         $detectedPaths = New-Object System.Collections.ArrayList
         foreach ($d in $incompatDirs) { [void]$detectedPaths.Add($d.Path) }
-        foreach ($cf in $incompatCetFiles) { [void]$detectedPaths.Add($cf) }
+        if ($hasIncompatCetDir) { [void]$detectedPaths.Add($incompatCetDir) }
         foreach ($f in $incompatFiles) { [void]$detectedPaths.Add($f.FullName) }
         if ($hasIncompatMarker) { [void]$detectedPaths.Add($incompatMarker) }
         [Console]::Error.WriteLine(("INCOMPATIBLE_MOD_WARNING: Detected {0} artifacts in '{1}' ({2} item(s)): {3}. Pass -RemoveIncompatibleMods to remove them." -f $incompatMod, $GameFull, $detectedPaths.Count, ($detectedPaths -join '; ')))
@@ -513,10 +581,8 @@ foreach ($incompatMod in $NormalizedIncompat) {
                 Remove-Item -LiteralPath $d.Path -Recurse -Force
                 $removedCount++
             }
-            if ($incompatCetFiles.Count -gt 0) {
-                Assert-StrictChildDir -ParentDir $DstCetParent -ChildDir $incompatCetDir -Label ("incompatible CET mods/${incompatMod}Dev")
-                foreach ($cf in $incompatCetFiles) {
-                    [System.IO.File]::Delete($cf)
+            if ($hasIncompatCetDir) {
+                if (Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $incompatCetDir -Label ("incompatible CET mods/${incompatMod}Dev")) {
                     $removedCount++
                 }
             }
@@ -600,7 +666,7 @@ if ($voicePackArchives.Count -gt 1) {
 }
 
 $cetFilesToCopy = New-Object System.Collections.ArrayList
-if ([System.IO.Directory]::Exists($SrcCetDir)) {
+if ($IncludeCetDevHarness -and [System.IO.Directory]::Exists($SrcCetDir)) {
     foreach ($cfName in @('init.lua', 'scenarios.lua')) {
         $cfPath = Join-Path $SrcCetDir $cfName
         if ([System.IO.File]::Exists($cfPath)) {
@@ -612,7 +678,7 @@ if ([System.IO.Directory]::Exists($SrcCetDir)) {
         }
     }
 }
-if ($cetFilesToCopy.Count -gt 0) {
+if ($IncludeCetDevHarness -and $cetFilesToCopy.Count -gt 0) {
     [void]$expectedDstDirs.Add($DstCetDir)
 }
 
@@ -647,6 +713,27 @@ if ($allDestinationsValid -and [System.IO.Directory]::Exists($DstArchiveDir)) {
         if (-not $allDestinationsValid) { break }
     }
 }
+if ($allDestinationsValid -and [System.IO.Directory]::Exists($DstCetParent)) {
+    if (-not $IncludeCetDevHarness) {
+        if ([System.IO.Directory]::Exists($DstCetDir)) {
+            $allDestinationsValid = $false
+        } else {
+            foreach ($cd in @(Get-ChildItem -LiteralPath $DstCetParent -Directory -Force -ErrorAction SilentlyContinue)) {
+                if ($cd.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$') {
+                    $allDestinationsValid = $false
+                    break
+                }
+            }
+        }
+    } else {
+        foreach ($cd in @(Get-ChildItem -LiteralPath $DstCetParent -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($cd.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$' -and (-not $cd.Name.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase))) {
+                $allDestinationsValid = $false
+                break
+            }
+        }
+    }
+}
 if ($allDestinationsValid) {
     foreach ($efEntry in $expectedDstFiles) {
         if (-not [System.IO.File]::Exists($efEntry.Dst)) {
@@ -672,10 +759,13 @@ if (-not $Force -and $allDestinationsValid -and [System.IO.File]::Exists($marker
         $prevMod  = [string](Get-JsonProp $existingMarker 'mod_folder_name' '')
         $prevArch = [string](Get-JsonProp $existingMarker 'archive_prefix' '')
         $prevCet  = [string](Get-JsonProp $existingMarker 'cet_mod_name' '')
+        $prevIncCetProp = $existingMarker.PSObject.Properties['include_cet_dev_harness']
+        $prevIncCetValid = ($null -ne $prevIncCetProp) -and ([bool]$prevIncCetProp.Value -eq [bool]$IncludeCetDevHarness)
         if ($prevHash.Equals($contentHash, [StringComparison]::OrdinalIgnoreCase) -and
             $prevMod.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase) -and
             $prevArch.Equals($ArchivePrefix, [StringComparison]::OrdinalIgnoreCase) -and
-            $prevCet.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase)) {
+            $prevCet.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase) -and
+            $prevIncCetValid) {
             Write-Output "DEPLOY_SKIPPED content_sha256=$contentHash copies=0"
             exit 0
         }
@@ -741,24 +831,44 @@ foreach ($stalePattern in @(($ArchivePrefix + '*.archive'), ($ArchivePrefix + '*
 }
 
 # ---------------------------------------------------------------------------
-# 5. Copy ONLY init.lua & scenarios.lua into CET Mod Dir (preserve state)
+# 5. CET Dev Harness Handling (default: zero *Dev dirs; -IncludeCetDevHarness: exclusive)
 # ---------------------------------------------------------------------------
-if ($cetFilesToCopy.Count -gt 0) {
-    if (-not [System.IO.Directory]::Exists($DstCetDir)) {
-        [System.IO.Directory]::CreateDirectory($DstCetDir) | Out-Null
+if (-not $IncludeCetDevHarness) {
+    if ([System.IO.Directory]::Exists($DstCetDir)) {
+        $null = Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $DstCetDir -Label 'CET mods'
     }
-    foreach ($cfPath in $cetFilesToCopy) {
-        $cfName = [System.IO.Path]::GetFileName($cfPath)
-        $dstCetFile = Join-Path $DstCetDir $cfName
-        $needsCopy = $true
-        if ([System.IO.File]::Exists($dstCetFile)) {
-            if ((Get-FileSha256Hex $cfPath).Equals((Get-FileSha256Hex $dstCetFile), [StringComparison]::OrdinalIgnoreCase)) {
-                $needsCopy = $false
+    if ([System.IO.Directory]::Exists($DstCetParent)) {
+        foreach ($cd in @(Get-ChildItem -LiteralPath $DstCetParent -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($cd.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$') {
+                $null = Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $cd.FullName -Label ("stale CET mods/$($cd.Name)")
             }
         }
-        if ($needsCopy) {
-            Write-AtomicFileCopy -SrcPath $cfPath -DstPath $dstCetFile
-            $copiedCount++
+    }
+} else {
+    if ([System.IO.Directory]::Exists($DstCetParent)) {
+        foreach ($cd in @(Get-ChildItem -LiteralPath $DstCetParent -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($cd.Name -match '^Edgerunners207[0-9A-Za-z_]*Dev$' -and (-not $cd.Name.Equals($CetModName, [StringComparison]::OrdinalIgnoreCase))) {
+                $null = Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $cd.FullName -Label ("sibling CET mods/$($cd.Name)")
+            }
+        }
+    }
+    if ($cetFilesToCopy.Count -gt 0) {
+        if (-not [System.IO.Directory]::Exists($DstCetDir)) {
+            [System.IO.Directory]::CreateDirectory($DstCetDir) | Out-Null
+        }
+        foreach ($cfPath in $cetFilesToCopy) {
+            $cfName = [System.IO.Path]::GetFileName($cfPath)
+            $dstCetFile = Join-Path $DstCetDir $cfName
+            $needsCopy = $true
+            if ([System.IO.File]::Exists($dstCetFile)) {
+                if ((Get-FileSha256Hex $cfPath).Equals((Get-FileSha256Hex $dstCetFile), [StringComparison]::OrdinalIgnoreCase)) {
+                    $needsCopy = $false
+                }
+            }
+            if ($needsCopy) {
+                Write-AtomicFileCopy -SrcPath $cfPath -DstPath $dstCetFile
+                $copiedCount++
+            }
         }
     }
 }
@@ -767,12 +877,13 @@ if ($cetFilesToCopy.Count -gt 0) {
 # 6. Write Atomic Per-Mod Marker
 # ---------------------------------------------------------------------------
 $markerObj = [ordered]@{
-    source_path     = $SourceFull
-    mod_folder_name = $ModFolderName
-    archive_prefix  = $ArchivePrefix
-    cet_mod_name    = $CetModName
-    content_sha256  = $contentHash
-    deployed_utc    = [DateTime]::UtcNow.ToString('o')
+    source_path             = $SourceFull
+    mod_folder_name         = $ModFolderName
+    archive_prefix          = $ArchivePrefix
+    cet_mod_name            = $CetModName
+    include_cet_dev_harness = [bool]$IncludeCetDevHarness
+    content_sha256          = $contentHash
+    deployed_utc            = [DateTime]::UtcNow.ToString('o')
 }
 Write-AtomicText -DstPath $markerPath -Content ($markerObj | ConvertTo-Json -Depth 4)
 Write-Output "DEPLOY_OK content_sha256=$contentHash copies=$copiedCount"
