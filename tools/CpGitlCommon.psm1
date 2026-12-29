@@ -666,17 +666,78 @@ function Write-CpHumanActivityIfUnmanaged {
     if ($running.Count -eq 0) { return $false }
 
     $mgPath = Join-Path $StateDir 'managed_game.json'
+    $lmePath = Join-Path $StateDir 'last_managed_exit.json'
     $haPath = Join-Path $StateDir 'human_activity.json'
+
+    $managedPid = 0
+    $managedTicks = [int64]0
+    $hasManaged = $false
+    if ([System.IO.File]::Exists($mgPath)) {
+        try {
+            $mg = Get-Content -LiteralPath $mgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $managedPid = [int](Get-CpJsonProp $mg 'pid' 0)
+            $managedTicks = [int64](Get-CpJsonProp $mg 'start_time_utc_ticks' 0)
+            if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
+        } catch {}
+    }
+
+    $lmePid = 0
+    $lmeTicks = [int64]0
+    $hasLme = $false
+    if ([System.IO.File]::Exists($lmePath)) {
+        try {
+            $lme = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $lmePid = [int](Get-CpJsonProp $lme 'pid' 0)
+            $lmeTicks = [int64](Get-CpJsonProp $lme 'start_time_utc_ticks' 0)
+            if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
+        } catch {}
+    }
+
     $unmProc = $null
     foreach ($p in $running) {
-        $pTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks([int]$p.Id)
+        $procId = [int]$p.Id
+        $pTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks($procId)
         if ($pTicks -le 0) {
             try { $pTicks = [int64]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
         }
-        if (-not (Test-CpManagedGameOwnership -TargetPid ([int]$p.Id) -TargetStartUtcTicks $pTicks -RecordPath $mgPath)) {
-            $unmProc = @{ Id = [int]$p.Id; Ticks = $pTicks }
-            break
+        if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+            ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
+            continue
         }
+        if ($pTicks -le 0) {
+            if (($hasManaged -and $procId -eq $managedPid) -or ($hasLme -and $procId -eq $lmePid)) {
+                for ($w = 0; $w -lt 5; $w++) {
+                    Start-Sleep -Milliseconds 100
+                    $deadStep = $false
+                    try { $p.Refresh(); if ($p.HasExited) { $deadStep = $true } } catch { $deadStep = $true }
+                    if ($deadStep -or $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue) -or (-not [CpGitlNativeV1]::IsProcessAliveExact($procId, 0))) {
+                        break
+                    }
+                    $pTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks($procId)
+                    if ($pTicks -gt 0) { break }
+                }
+            }
+            $isDead = $false
+            try { $p.Refresh(); if ($p.HasExited) { $isDead = $true } } catch { $isDead = $true }
+            if (-not $isDead -and $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $isDead = $true }
+            if ($isDead -or (-not [CpGitlNativeV1]::IsProcessAliveExact($procId, 0))) {
+                continue
+            }
+            if ($pTicks -le 0) {
+                $pTicks = [int64][CpGitlNativeV1]::TryGetProcessCreationTicks($procId)
+            }
+            if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
+                continue
+            }
+            # Never stamp start_ticks == 0 for a terminating/vanishing PID
+            if ($pTicks -le 0) {
+                try { $p.Refresh(); if ($p.HasExited) { continue } } catch { continue }
+                if ($null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { continue }
+            }
+        }
+        $unmProc = @{ Id = $procId; Ticks = $pTicks }
+        break
     }
     if ($null -eq $unmProc) { return $false }
 
@@ -760,6 +821,233 @@ function Capture-CpGameWindowPng {
     )
     if ($Hwnd -eq [IntPtr]::Zero) { return $false }
     return [CpGitlNativeV1]::CaptureWindowPng($Hwnd, $OutPath, $MaxAttempts, $SleepMs)
+}
+
+function New-CpContactSheetPng {
+    param(
+        [Parameter(Mandatory = $true)][string]$ImageDir,
+        [int]$MinScreenshots = 4,
+        [int]$MaxTilesPerSheet = 9,
+        [int]$MaxBytes = 2000000,
+        [string]$SheetPrefix = 'contact_sheet_'
+    )
+    $created = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($ImageDir) -or (-not [System.IO.Directory]::Exists($ImageDir))) {
+        return [string[]]$created.ToArray()
+    }
+    if ($MinScreenshots -lt 1) { $MinScreenshots = 1 }
+    if ($MaxTilesPerSheet -lt 1) { $MaxTilesPerSheet = 1 }
+    if ($MaxBytes -lt 100000) { $MaxBytes = 100000 }
+    if ([string]::IsNullOrWhiteSpace($SheetPrefix)) { $SheetPrefix = 'contact_sheet_' }
+
+    $prefixRx = '^' + [regex]::Escape($SheetPrefix) + '.*\.png$'
+    $allPngs = @(Get-ChildItem -LiteralPath $ImageDir -Filter '*.png' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+
+    # Remove pre-existing contact sheets first so re-runs are idempotent and never self-stitch
+    foreach ($pf in $allPngs) {
+        if ($pf.Name -imatch $prefixRx) {
+            try { $null = Remove-CpFileWithRetry -Path $pf.FullName -MaxAttempts 6 -SleepMs 100 } catch {}
+        }
+    }
+
+    $rawFiles = @($allPngs | Where-Object { $_.Name -inotmatch $prefixRx })
+    if ($rawFiles.Count -lt $MinScreenshots) {
+        return [string[]]$created.ToArray()
+    }
+
+    $pad = 8
+    $gap = 8
+    $slotW = 640
+    $slotH = 360
+    $labelH = 30
+    $cellW = $slotW
+    $cellH = $labelH + $slotH
+
+    $bgColor = [System.Drawing.Color]::FromArgb(18, 20, 24)
+    $barColor = [System.Drawing.Color]::FromArgb(28, 32, 40)
+    $slotBgColor = [System.Drawing.Color]::FromArgb(10, 12, 16)
+    $borderColor = [System.Drawing.Color]::FromArgb(72, 80, 96)
+    $textColor = [System.Drawing.Color]::FromArgb(242, 246, 252)
+
+    $pageNum = 0
+    for ($startIdx = 0; $startIdx -lt $rawFiles.Count; $startIdx += $MaxTilesPerSheet) {
+        $pageNum++
+        $endIdx = [Math]::Min($rawFiles.Count - 1, $startIdx + $MaxTilesPerSheet - 1)
+        $pageCount = ($endIdx - $startIdx) + 1
+
+        if ($pageCount -le 1) {
+            $cols = 1; $rows = 1
+        } elseif ($pageCount -eq 2) {
+            $cols = 2; $rows = 1
+        } elseif ($pageCount -eq 3) {
+            $cols = 3; $rows = 1
+        } elseif ($pageCount -eq 4) {
+            $cols = 2; $rows = 2
+        } elseif ($pageCount -le 6) {
+            $cols = 3; $rows = 2
+        } elseif ($pageCount -le 9) {
+            $cols = 3; $rows = 3
+        } else {
+            $cols = [int][Math]::Ceiling([Math]::Sqrt($pageCount))
+            $rows = [int][Math]::Ceiling($pageCount / [double]$cols)
+        }
+
+        $canvasW = ($pad * 2) + ($cols * $cellW) + (($cols - 1) * $gap)
+        $canvasH = ($pad * 2) + ($rows * $cellH) + (($rows - 1) * $gap)
+
+        $sheetName = "{0}{1:D2}.png" -f $SheetPrefix, $pageNum
+        $sheetPath = Join-Path $ImageDir $sheetName
+
+        $canvas = $null
+        $g = $null
+        $barBrush = $null
+        $slotBrush = $null
+        $textBrush = $null
+        $borderPen = $null
+        $font = $null
+        $strFmt = $null
+        $finalBytes = $null
+
+        try {
+            $canvas = New-Object System.Drawing.Bitmap($canvasW, $canvasH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $g = [System.Drawing.Graphics]::FromImage($canvas)
+            $g.Clear($bgColor)
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+
+            $barBrush = New-Object System.Drawing.SolidBrush($barColor)
+            $slotBrush = New-Object System.Drawing.SolidBrush($slotBgColor)
+            $textBrush = New-Object System.Drawing.SolidBrush($textColor)
+            $borderPen = New-Object System.Drawing.Pen($borderColor, 1.0)
+            try {
+                $font = New-Object System.Drawing.Font('Consolas', 11.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
+            } catch {
+                $font = New-Object System.Drawing.Font([System.Drawing.FontFamily]::GenericMonospace, 11.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Point)
+            }
+            $strFmt = New-Object System.Drawing.StringFormat
+            $strFmt.Alignment = [System.Drawing.StringAlignment]::Near
+            $strFmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+            $strFmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+            $strFmt.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+
+            for ($t = 0; $t -lt $pageCount; $t++) {
+                $rawFile = $rawFiles[$startIdx + $t]
+                $globalNum = $startIdx + $t + 1
+                $col = $t % $cols
+                $row = [int][Math]::Floor($t / [double]$cols)
+                $cx = $pad + ($col * ($cellW + $gap))
+                $cy = $pad + ($row * ($cellH + $gap))
+
+                # Label header bar
+                $g.FillRectangle($barBrush, $cx, $cy, $cellW, $labelH)
+                $stem = [System.IO.Path]::GetFileNameWithoutExtension($rawFile.Name)
+                $labelText = "[#{0}] {1}" -f $globalNum, $stem
+                $labelRect = New-Object System.Drawing.RectangleF(([single]($cx + 6)), ([single]$cy), ([single]($cellW - 12)), ([single]$labelH))
+                $g.DrawString($labelText, $font, $textBrush, $labelRect, $strFmt)
+
+                # Image slot background
+                $slotY = $cy + $labelH
+                $g.FillRectangle($slotBrush, $cx, $slotY, $slotW, $slotH)
+
+                # Decode raw PNG from memory so source file is never locked on disk
+                $srcMs = $null
+                $srcImg = $null
+                try {
+                    $rawBytes = [System.IO.File]::ReadAllBytes($rawFile.FullName)
+                    $srcMs = New-Object System.IO.MemoryStream(,$rawBytes)
+                    $srcImg = [System.Drawing.Image]::FromStream($srcMs)
+                    if ($srcImg.Width -gt 0 -and $srcImg.Height -gt 0) {
+                        $scale = [Math]::Min($slotW / [double]$srcImg.Width, $slotH / [double]$srcImg.Height)
+                        $drawW = [Math]::Max(1, [int][Math]::Round($srcImg.Width * $scale))
+                        $drawH = [Math]::Max(1, [int][Math]::Round($srcImg.Height * $scale))
+                        $drawX = $cx + [int][Math]::Floor(($slotW - $drawW) / 2.0)
+                        $drawY = $slotY + [int][Math]::Floor(($slotH - $drawH) / 2.0)
+                        $dstRect = New-Object System.Drawing.Rectangle($drawX, $drawY, $drawW, $drawH)
+                        $g.DrawImage($srcImg, $dstRect)
+                    }
+                } finally {
+                    if ($null -ne $srcImg) { $srcImg.Dispose() }
+                    if ($null -ne $srcMs) { $srcMs.Dispose() }
+                }
+
+                # Cell border and header divider
+                $g.DrawLine($borderPen, $cx, $slotY, ($cx + $cellW - 1), $slotY)
+                $g.DrawRectangle($borderPen, $cx, $cy, ($cellW - 1), ($cellH - 1))
+            }
+
+            $g.Dispose()
+            $g = $null
+
+            # Encode PNG to memory and iteratively downscale if >= MaxBytes
+            $curBmp = $canvas
+            $canvas = $null
+            try {
+                for ($iter = 0; $iter -lt 8; $iter++) {
+                    $encMs = New-Object System.IO.MemoryStream
+                    try {
+                        $curBmp.Save($encMs, [System.Drawing.Imaging.ImageFormat]::Png)
+                        $finalBytes = $encMs.ToArray()
+                    } finally {
+                        $encMs.Dispose()
+                    }
+                    if ($finalBytes.Length -lt $MaxBytes) {
+                        break
+                    }
+                    $nextW = [int][Math]::Round($curBmp.Width * 0.82)
+                    $nextH = [int][Math]::Round($curBmp.Height * 0.82)
+                    if ($nextW -lt 320 -or $nextH -lt 200) {
+                        break
+                    }
+                    $scaledBmp = New-Object System.Drawing.Bitmap($nextW, $nextH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                    $sg = [System.Drawing.Graphics]::FromImage($scaledBmp)
+                    try {
+                        $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                        $sg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                        $sg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                        $sg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+                        $sg.DrawImage($curBmp, 0, 0, $nextW, $nextH)
+                    } finally {
+                        $sg.Dispose()
+                    }
+                    $curBmp.Dispose()
+                    $curBmp = $scaledBmp
+                }
+            } finally {
+                if ($null -ne $curBmp) { $curBmp.Dispose() }
+            }
+
+            if ($null -ne $finalBytes -and $finalBytes.Length -gt 0) {
+                $tmpSheet = "{0}.tmp.{1}.{2}" -f $sheetPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+                try {
+                    [System.IO.File]::WriteAllBytes($tmpSheet, $finalBytes)
+                    if ([System.IO.File]::Exists($sheetPath)) {
+                        [System.IO.File]::Replace($tmpSheet, $sheetPath, $null)
+                    } else {
+                        [System.IO.File]::Move($tmpSheet, $sheetPath)
+                    }
+                } finally {
+                    if ([System.IO.File]::Exists($tmpSheet)) {
+                        try { [System.IO.File]::Delete($tmpSheet) } catch {}
+                    }
+                }
+                $created.Add($sheetName) | Out-Null
+            }
+        } finally {
+            if ($null -ne $strFmt) { $strFmt.Dispose() }
+            if ($null -ne $font) { $font.Dispose() }
+            if ($null -ne $borderPen) { $borderPen.Dispose() }
+            if ($null -ne $textBrush) { $textBrush.Dispose() }
+            if ($null -ne $slotBrush) { $slotBrush.Dispose() }
+            if ($null -ne $barBrush) { $barBrush.Dispose() }
+            if ($null -ne $g) { $g.Dispose() }
+            if ($null -ne $canvas) { $canvas.Dispose() }
+        }
+    }
+
+    return [string[]]$created.ToArray()
 }
 
 function Invoke-CpPruneSaveBackups {
@@ -1959,6 +2247,7 @@ Export-ModuleMember -Function @(
     'Send-CpSpacePulse',
     'Send-CpKeyPulse',
     'Capture-CpGameWindowPng',
+    'New-CpContactSheetPng',
     'Invoke-CpPruneSaveBackups',
     'Invoke-CpSaveJournalRecovery',
     'Get-CpWarmSessionStatus',

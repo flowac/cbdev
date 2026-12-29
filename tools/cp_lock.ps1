@@ -1050,12 +1050,20 @@ function Test-HumanGameActivity {
 
     $lastManagedExit = $null
     $managedSettleTicks = [long]0
+    $lmePid = 0
+    $lmeTicks = [long]0
+    $hasLme = $false
     if ([System.IO.File]::Exists($LastManagedExitPath)) {
         try {
             $lastManagedExit = Get-Content -Path $LastManagedExitPath -Raw | ConvertFrom-Json
             $exTicks = [long](Get-JsonProp $lastManagedExit 'exit_utc_ticks' 0)
             $stTicks = [long](Get-JsonProp $lastManagedExit 'saves_settled_utc_ticks' 0)
             $managedSettleTicks = [Math]::Max($exTicks, $stTicks)
+            $lmePid = [int](Get-JsonProp $lastManagedExit 'pid' 0)
+            $lmeTicks = [long](Get-JsonProp $lastManagedExit 'start_time_utc_ticks' 0)
+            if ($lmePid -gt 0 -and $lmeTicks -gt 0) {
+                $hasLme = $true
+            }
         } catch {}
     }
 
@@ -1072,14 +1080,52 @@ function Test-HumanGameActivity {
     $firstUnmPid = 0
     $firstUnmTicks = [long]0
     foreach ($p in $runningProcs) {
-        $pTicks = [CpLockNative]::TryGetProcessCreationTicks($p.Id)
-        if ($hasManaged -and $p.Id -eq $managedPid -and $pTicks -eq $managedTicks) {
+        $procId = [int]$p.Id
+        $pTicks = [long][CpLockNative]::TryGetProcessCreationTicks($procId)
+        if ($pTicks -le 0) {
+            try { $pTicks = [long]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+        }
+        if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+            ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
             $matchedManagedRunning = $true
             continue
         }
-        [void]$unmanagedPids.Add([int]$p.Id)
+        if ($pTicks -le 0) {
+            # Guard dying-process TOCTOU race: wait briefly if PID matches managed/last-exit, then verify liveness
+            if (($hasManaged -and $procId -eq $managedPid) -or ($hasLme -and $procId -eq $lmePid)) {
+                for ($w = 0; $w -lt 5; $w++) {
+                    Start-Sleep -Milliseconds 100
+                    $deadStep = $false
+                    try { $p.Refresh(); if ($p.HasExited) { $deadStep = $true } } catch { $deadStep = $true }
+                    if ($deadStep -or $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue) -or ([CpLockNative]::CheckProcessLiveness($procId, 0) -eq 'Dead')) {
+                        break
+                    }
+                    $pTicks = [long][CpLockNative]::TryGetProcessCreationTicks($procId)
+                    if ($pTicks -gt 0) { break }
+                }
+            }
+            $isDead = $false
+            try { $p.Refresh(); if ($p.HasExited) { $isDead = $true } } catch { $isDead = $true }
+            if (-not $isDead -and $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $isDead = $true }
+            $liveState = [CpLockNative]::CheckProcessLiveness($procId, 0)
+            if ($isDead -or $liveState -eq 'Dead') {
+                continue
+            }
+            if ($pTicks -le 0) {
+                $pTicks = [long][CpLockNative]::TryGetProcessCreationTicks($procId)
+            }
+            if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
+                $matchedManagedRunning = $true
+                continue
+            }
+            if ($pTicks -le 0 -and $liveState -ne 'AliveAccessDenied') {
+                continue
+            }
+        }
+        [void]$unmanagedPids.Add($procId)
         if ($firstUnmPid -eq 0) {
-            $firstUnmPid = [int]$p.Id
+            $firstUnmPid = $procId
             $firstUnmTicks = $pTicks
         }
     }

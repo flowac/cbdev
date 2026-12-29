@@ -76,6 +76,41 @@ public static class CpDeployNativeV1 {
     Add-Type -TypeDefinition $deployNativeCs -Language CSharp
 }
 
+if (-not ('CpDeployLivenessV2' -as [type])) {
+    $deployLiveCs = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CpDeployLivenessV2 {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public static string CheckProcessLiveness(int pid) {
+        if (pid <= 0) return "Dead";
+        IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+        if (h == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            return (err == 5) ? "AliveAccessDenied" : "Dead";
+        }
+        try {
+            uint exitCode;
+            if (!GetExitCodeProcess(h, out exitCode) || exitCode != 259u) return "Dead";
+            return "Alive";
+        } finally {
+            CloseHandle(h);
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $deployLiveCs -Language CSharp
+}
+
 if ([string]::IsNullOrWhiteSpace($ModFolderName)) {
     throw 'Missing required -ModFolderName parameter.'
 }
@@ -341,6 +376,18 @@ function Invoke-DeployBrokerGuards {
         } catch {}
     }
 
+    $lmePid = 0
+    $lmeTicks = [long]0
+    $hasLme = $false
+    if ([System.IO.File]::Exists($lmePath)) {
+        try {
+            $lmeTop = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $lmePid = [int](Get-JsonProp $lmeTop 'pid' 0)
+            $lmeTicks = [long](Get-JsonProp $lmeTop 'start_time_utc_ticks' 0)
+            if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
+        } catch {}
+    }
+
     $existingHa = $null
     if ([System.IO.File]::Exists($haPath)) {
         try { $existingHa = Get-Content -LiteralPath $haPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
@@ -353,16 +400,57 @@ function Invoke-DeployBrokerGuards {
 
     $runningGame = @(Get-Process -Name $GameProcessName -ErrorAction SilentlyContinue)
     if ($runningGame.Count -gt 0) {
+        $alivePids = New-Object System.Collections.ArrayList
         $unmProc = $null
         foreach ($p in $runningGame) {
-            $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks([int]$p.Id)
-            $isManagedMatch = $hasManaged -and ($p.Id -eq $managedPid) -and ($pTicks -eq $managedTicks -or $pTicks -eq 0)
-            if (-not $isManagedMatch) {
-                if ($pTicks -le 0) {
-                    try { $pTicks = $p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+            $procId = [int]$p.Id
+            $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks($procId)
+            if ($pTicks -le 0) {
+                try { $pTicks = [long]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } catch {}
+            }
+            $isManagedMatch = ($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                              ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)
+            if ($isManagedMatch) {
+                if ([CpDeployLivenessV2]::CheckProcessLiveness($procId) -ne 'Dead') {
+                    [void]$alivePids.Add($procId)
                 }
-                $unmProc = @{ Id = [int]$p.Id; Ticks = $pTicks }
-                break
+                continue
+            }
+            if ($pTicks -le 0) {
+                if (($hasManaged -and $procId -eq $managedPid) -or ($hasLme -and $procId -eq $lmePid)) {
+                    for ($w = 0; $w -lt 5; $w++) {
+                        Start-Sleep -Milliseconds 100
+                        $deadStep = $false
+                        try { $p.Refresh(); if ($p.HasExited) { $deadStep = $true } } catch { $deadStep = $true }
+                        if ($deadStep -or $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue) -or ([CpDeployLivenessV2]::CheckProcessLiveness($procId) -eq 'Dead')) {
+                            break
+                        }
+                        $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks($procId)
+                        if ($pTicks -gt 0) { break }
+                    }
+                }
+                $isDead = $false
+                try { $p.Refresh(); if ($p.HasExited) { $isDead = $true } } catch { $isDead = $true }
+                if (-not $isDead -and $null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $isDead = $true }
+                $liveState = [CpDeployLivenessV2]::CheckProcessLiveness($procId)
+                if ($isDead -or $liveState -eq 'Dead') {
+                    continue
+                }
+                if ($pTicks -le 0) {
+                    $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks($procId)
+                }
+                if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                    ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
+                    [void]$alivePids.Add($procId)
+                    continue
+                }
+                if ($pTicks -le 0 -and $liveState -ne 'AliveAccessDenied') {
+                    continue
+                }
+            }
+            [void]$alivePids.Add($procId)
+            if ($null -eq $unmProc) {
+                $unmProc = @{ Id = $procId; Ticks = $pTicks }
             }
         }
         if ($null -ne $unmProc) {
@@ -378,8 +466,10 @@ function Invoke-DeployBrokerGuards {
             }
             try { Write-AtomicText -DstPath $haPath -Content ($actObj | ConvertTo-Json -Depth 4) } catch {}
         }
-        [Console]::Error.WriteLine("Refusing ${opName}: process '$GameProcessName' is currently running (PID $($runningGame[0].Id)).")
-        exit 21
+        if ($alivePids.Count -gt 0) {
+            [Console]::Error.WriteLine("Refusing ${opName}: process '$GameProcessName' is currently running (PID $($alivePids[0])).")
+            exit 21
+        }
     }
 
     $recUntil = [long](Get-JsonProp $existingHa 'cooldown_until_utc_ticks' 0)

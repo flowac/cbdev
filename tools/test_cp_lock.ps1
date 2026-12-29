@@ -1699,6 +1699,90 @@ Remove-CpWarmSessionRecord -BrokerRoot '$bRootEsc'
         $wsAfter = Get-CpWarmSessionStatus -BrokerRoot $bRoot -RepoName 'cb2076'
         Assert-Equal $wsAfter.exists $false '21e warm_gitl_session.json removed after stop'
     }
+
+    # -----------------------------------------------------------------------
+    # Test 22: Option-1 Dying-Process TOCTOU & last_managed_exit.json Attribution
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 22: Option-1 Dying-Process TOCTOU & last_managed_exit.json Guard' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $b22  = Assert-InSandbox (Join-Path $SandboxRoot 't22_broker')
+        $st22 = Assert-InSandbox (Join-Path $b22 'state')
+        $gd22 = Assert-InSandbox (Join-Path $SandboxRoot 't22_gamedir')
+        $sd22 = Assert-InSandbox (Join-Path $SandboxRoot 't22_saves')
+        $sr22 = Assert-InSandbox (Join-Path $SandboxRoot 't22_src')
+        foreach ($d in @($b22, $st22, $gd22, $sd22, $sr22)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        $ha22  = Join-Path $st22 'human_activity.json'
+        $mg22  = Join-Path $st22 'managed_game.json'
+        $lme22 = Join-Path $st22 'last_managed_exit.json'
+
+        # 22a. Process matching last_managed_exit.json (after managed_game.json deleted) must NOT stamp human_activity.json
+        $mp22a = Start-Process -FilePath $MockExePath -ArgumentList '15000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp22a)
+        Start-Sleep -Milliseconds 150
+        try {
+            $ticks22a = Get-CpProcessCreationTicks -TargetPid $mp22a.Id
+            Assert-True ($ticks22a -gt 0) '22a creation ticks must be > 0'
+            $now22 = [DateTime]::UtcNow.Ticks
+            Write-CpLastManagedExit -RecordPath $lme22 -GamePid $mp22a.Id -StartFileTimeTicks $ticks22a -RunId 't22_run' -ExitUtcTicks $now22 -SavesSettledUtcTicks $now22
+            if ([System.IO.File]::Exists($mg22)) { [System.IO.File]::Delete($mg22) }
+            if ([System.IO.File]::Exists($ha22)) { [System.IO.File]::Delete($ha22) }
+
+            $stRes22a = Invoke-PsSync -ScriptPath $CpLockPs1 -ArgList @('status', '-Json', '-BrokerRoot', $b22, '-GameProcessName', $MockProcName, '-SavedGamesDir', $sd22, '-CooldownSeconds', '30')
+            Assert-Equal $stRes22a.ExitCode 0 "22a cp_lock status failed: $($stRes22a.Stderr)"
+            $stObj22a = $stRes22a.Stdout | ConvertFrom-Json
+            Assert-Equal $stObj22a.unmanaged_game_running $false '22a last_managed_exit match must not be flagged unmanaged in cp_lock'
+            Assert-True (-not [System.IO.File]::Exists($ha22)) '22a cp_lock must not write human_activity.json for last_managed_exit match'
+
+            $wHa22a = Write-CpHumanActivityIfUnmanaged -StateDir $st22 -GameProcessName $MockProcName -CooldownSeconds 30
+            Assert-Equal $wHa22a $false '22a Write-CpHumanActivityIfUnmanaged must return false for last_managed_exit match'
+            Assert-True (-not [System.IO.File]::Exists($ha22)) '22a CpGitlCommon must not write human_activity.json for last_managed_exit match'
+
+            $dep22a = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $sr22, '-GameDir', $gd22, '-ModFolderName', 'TestMod', '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $b22, '-SavedGamesDir', $sd22, '-CooldownSeconds', '30')
+            Assert-Equal $dep22a.ExitCode 21 '22a deploy must still refuse while managed process is exiting'
+            Assert-True (-not [System.IO.File]::Exists($ha22)) '22a deploy_to_gamedir must not stamp human_activity.json for last_managed_exit match'
+        } finally {
+            if (-not $mp22a.HasExited) { $mp22a.Kill(); [void]$mp22a.WaitForExit(3000) }
+        }
+
+        # 22b. Rapidly exiting managed process race must NEVER stamp human_activity.json with start_ticks == 0
+        if ([System.IO.File]::Exists($ha22)) { [System.IO.File]::Delete($ha22) }
+        $mp22b = Start-Process -FilePath $MockExePath -ArgumentList '250' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp22b)
+        $ticks22b = Get-CpProcessCreationTicks -TargetPid $mp22b.Id
+        if ($ticks22b -gt 0) {
+            Write-CpManagedGameRecord -RecordPath $mg22 -GamePid $mp22b.Id -StartFileTimeTicks $ticks22b -ExePath $MockExePath -RunId 't22b_run'
+            $now22b = [DateTime]::UtcNow.Ticks
+            Write-CpLastManagedExit -RecordPath $lme22 -GamePid $mp22b.Id -StartFileTimeTicks $ticks22b -RunId 't22b_run' -ExitUtcTicks $now22b -SavesSettledUtcTicks $now22b
+        }
+        $sw22b = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw22b.ElapsedMilliseconds -lt 600) {
+            $null = Write-CpHumanActivityIfUnmanaged -StateDir $st22 -GameProcessName $MockProcName -CooldownSeconds 30
+            Start-Sleep -Milliseconds 30
+        }
+        [void]$mp22b.WaitForExit(3000)
+        Assert-True (-not [System.IO.File]::Exists($ha22)) '22b dying managed process must never stamp human_activity.json'
+
+        # 22c. Control: genuinely alive unmanaged process IS flagged and stamped with start_ticks > 0
+        if ([System.IO.File]::Exists($mg22)) { [System.IO.File]::Delete($mg22) }
+        if ([System.IO.File]::Exists($lme22)) { [System.IO.File]::Delete($lme22) }
+        if ([System.IO.File]::Exists($ha22)) { [System.IO.File]::Delete($ha22) }
+        $mp22c = Start-Process -FilePath $MockExePath -ArgumentList '15000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp22c)
+        Start-Sleep -Milliseconds 150
+        try {
+            $wHa22c = Write-CpHumanActivityIfUnmanaged -StateDir $st22 -GameProcessName $MockProcName -CooldownSeconds 30
+            Assert-Equal $wHa22c $true '22c genuinely alive unmanaged process must return true'
+            Assert-True ([System.IO.File]::Exists($ha22)) '22c human_activity.json must be written for unmanaged process'
+            $haObj22c = Get-Content -LiteralPath $ha22 -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-Equal ([int]$haObj22c.last_seen_unmanaged_pid) $mp22c.Id '22c stamped unmanaged PID must match'
+            Assert-True ([int64]$haObj22c.last_seen_unmanaged_start_ticks -gt 0) '22c stamped unmanaged start_ticks must be > 0'
+        } finally {
+            if (-not $mp22c.HasExited) { $mp22c.Kill(); [void]$mp22c.WaitForExit(3000) }
+        }
+    }
 } finally {
     foreach ($p in @($TrackedProcs)) {
         try {
