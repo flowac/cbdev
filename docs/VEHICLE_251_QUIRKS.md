@@ -40,3 +40,19 @@ Companion to [REDENGINE_251_QUIRKS.md](./REDENGINE_251_QUIRKS.md) covering Patch
 ## 5. GITL Vehicle Showcase Staging & Summon-AI Braking
 
 - **GITL Showcase Staging & Summon-AI Braking:** Always include a flat open-road fallback (e.g. Heywood `(-1206, -960, 11.5)`) in `PrepareShowcaseStage()` when `GetNearestRoadFromPlayerInfo` is out of range/elevation (e.g. balcony saves). Furthermore, `VehicleSystem.SpawnPlayerVehicle` spawns vehicles `~40-60 m` away with an active summon autopilot that **ignores `Teleport(veh, ...)`** and drives away until it arrives within `< 5 m` of the player (breaking both stationary showcase screenshots and standstill `< 2.5 m/s` NOS purge checks). Immediately after a summoned vehicle attaches, briefly teleport the **player** to `vehPos + (3.2, 0, 0.3)` for `~0.7 s` with `veh.ForceBrakesUntilStoppedOrFor(15.0)` to trigger `< 5 m` summon-arrival completion and permanently shut down summon AI, then return the player to the stage and call `StageShowcaseVehicle(v, ...)` with `1.5 s` stream settle.
+
+---
+
+## 6. Verified Patch 2.51 CET 1.39 Vehicle & Component Transform APIs (Tier 3 Numeric Dump)
+
+Verified live on Patch 2.51 (`probe_fitment_xform_api_check` + `probe_fitment_transform_dump` across 8 settled chassis):
+- **Available on `IPlacedComponent` / `entMeshComponent` (including wheel, spinner, and custom aero components):**
+  - `comp:GetLocalPosition()` -> `Vector4` (exact Base- or slot-local position; matches `chassis_fitment_98.json` to `0.001–0.005 mm`).
+  - `comp:GetLocalOrientation()` -> `Quaternion` (`i, j, k, r`; emit explicitly as `{i,j,k,r}` in JSON because `sanitizeForJson` only converts `Vector4`).
+  - `comp:GetLocalTransform()` -> `Transform` (available).
+  - `comp:GetLocalToWorld()` -> `Matrix` (available for both body/aero parts and wheel components).
+- **NOT Exposed in CET 1.39 on Patch 2.51 (do NOT call without `pcall`):**
+  - `comp:GetWorldTransform()` (**missing**) — use `comp:GetLocalToWorld()` instead.
+  - `comp:GetVisualScale()` (**missing**).
+  - `veh:GetSlotComponent()` (**missing**) — resolve via `veh:FindComponentByName(CName.new("vehicle_slots"))` (available).
+- **Ground Raycast in CET Lua:** `Game.GetSpatialQueriesSystem():SyncRaycastByQueryFilter(pTop, pBot, flt, false, false)` has a different out-param signature in CET Lua than REDscript (`TraceResult` out-ref) and returns `false` unless routed through a REDscript helper method (or `WorldPosition` query); keep `compare_fitment_truth.py` resilient to `restingRideHeight = null` by falling back to `rigGroundZ` while validating attached-part transforms at `<= 2.0 mm / <= 0.5 deg`.

@@ -40,15 +40,16 @@ Follow this playbook whenever creating, refining, visually verifying, importing,
    - Triangulate every submesh (`bmesh.ops.triangulate`), keep `<= 2` UV layers (`UVMap`, `UVMap_1`), export via `bpy.ops.export_scene.gltf(..., export_tangents=True)`, and **assert every exported glTF submesh stays `< 58,000` vertices** (REDengine/WolvenKit enforces a hard 16-bit `65,535` vertex-index cap per submesh *after* glTF UV/sharp-normal splitting; catching overflow inside Blender takes ~5s instead of failing 8 minutes into WolvenKit import with exit `3`).
    - For engine-bay toggle props (e.g. `cb2079_ecu_laptop`), place feet on `Z = 0` facing `+Y`, add as `entMeshComponent` with `isEnabled = 0`, `LODMode = AlwaysVisible`, bound to `vehicle_slots :: Base` with exact per-chassis engine-bay `Position`/`Orientation`.
 
-### Phase D — Mandatory Visual QA Gate
-Render and **visually inspect directly** (`read_file`) before packing:
-- `wheels_pack_render.png`: 2x2 close-ups of each rim seated inside the vanilla tire (zero bead gap).
-- `<chassis>_<kit>_turnaround.png`: 2x2 `Front | 3/4 | Side | Back` turnaround with full donor body + bumpers + lower doors (`_a/_b/_c`) + spaced wheels.
-- `<chassis>_<kit>_clearance.png`: 2x2 close-ups of `+30°/+10cm` steer-bump, `-30°/+10cm` steer-bump, and rear 3/4 wing/ducktail/diffuser fitment.
-- Keep every committed PNG `< 2 MB`.
+### Phase D — Numeric-First Fitment QA Gate (Tiers 1–4)
+Follow a strict **Numeric-First Fitment QA** pyramid so geometry bugs fail fast at `0` vision tokens instead of burning live-game screenshot loops:
+1. **Tier 1 (Headless Numeric BVH, 0 Images):** Run 8-shard parallel `audit_allcars_fitment.py --tier1-only` (SHA-256 cached in `tools/.fitment_cache/`) verifying: `< 58k` verts/submesh, `<= 230` components, splitter ground clearance `>= 18 mm`, 5x3 steer `{-35,-20,0,+20,+35} deg` x bump/droop `>= 6 mm`, Z-fighting (`< 0.5 mm` & `|dot(n_a,n_b)| > 0.98`), hover `p10 <= 15 mm` + non-glass mount, 5 deg opening-panel hinge-arc swing from `json_rig/*.rig.json`, and seeded `--self-test-negative` failure proof.
+2. **Tier 2 (Diff-Only Contact Sheets):** Render Workbench contact-sheet tiles (`< 2 MB` each) ONLY for changed cars/assets after Tier 1 passes 100% (`0` tiles rendered on unchanged re-runs).
+3. **Tier 3 (Warm In-Game Numeric Transform Dump, 0 Screenshots):** Run `probe_fitment_transform_dump` in ONE warm GITL session (`-WarmServe` / `-WarmSend`) across `>= 8` representative chassis and compare via `tools/compare_fitment_truth.py` (`<= 2.0 mm` / `<= 0.5 deg`) to update `assets/car_mods/fitment_truth.json`.
+4. **Tier 4 (Live Screenshots — Shader / Lighting / Human Sign-Off Only):** Render and visually inspect (`read_file`) live screenshots or studio turnarounds (`wheels_pack_render.png`, `<chassis>_<kit>_turnaround.png`, `<chassis>_<kit>_clearance.png`, `< 2 MB` each) strictly for shader/PBR/CrystalCoat/lighting checks and final human sign-off.
 
-### Phase E — Patch 2.51 CR2W Import, Crash Guards & Round-Trip Verification
-1. Import GLBs with **`WolvenKit.CLI.exe import <file.glb> -o <out_dir> -k` WITHOUT `-gp`** over a matching 0-bone donor template `.mesh`.
+### Phase E — Patch 2.51 Directory-Batched CR2W Import, Python JSON Emission & Round-Trip Verification
+1. **5-Call Directory-Batched `WolvenKit.CLI.exe` + Python CR2W JSON Emission (Zero Per-File Loops, Zero PS 5.1 `Deep-Clone` Hot Loops):**
+   - Never call `WolvenKit.CLI.exe` inside per-file PowerShell loops (`import`, `convert serialize`, `convert deserialize`, or Stage `[6/6]` round-trip). Group uncached `.mesh` GLBs + 0-bone templates into one folder (`import <dir> -o <dir> -k` **WITHOUT `-gp`**), uncached `.xbm` PNGs + templates into one folder, serialize uncached CR2Ws in one flat folder (reusing cached donor JSONs from `%TEMP%\cb2079_fitment_donors` when `archive_stamp.json` matches), emit patched `.mesh.json`/`.app.json`/`.ent.json` via stdlib Python (`tools/_cr2w_fast_emit.py` run via Blender's bundled `python.exe`), deserialize all CR2Ws in one flat folder, and round-trip verify all unpacked files in one flat `convert serialize` + Python invariant check.
 2. Patch every custom `.mesh` JSON:
    - Clear **`preloadLocalMaterialInstances = @()`**, **`preloadExternalMaterials = @()`**, **`externalMaterials = @()`** (prevents `Cyberpunk2077.exe+0xDA3207` OOB crash).
    - For painted parts, clone the exact `multilayer_vehicle_destruction.mi` local material instance (preserving `CoatLayerMin = -1`, `CoatLayerMax = 21`) from vanilla donor `body_01.mesh`.
