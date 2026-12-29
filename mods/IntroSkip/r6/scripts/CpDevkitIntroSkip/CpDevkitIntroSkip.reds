@@ -94,11 +94,9 @@ private let m_cpIntroSkipAnimSkipDispatched: Bool;
 
 @wrapMethod(InitialLoadingScreenLogicController)
 protected cb func OnInitialize() -> Bool {
+  this.m_cpIntroSkipAnimSkipDispatched = false;
   let result: Bool = wrappedMethod();
-  if !this.m_cpIntroSkipAnimSkipDispatched {
-    this.m_cpIntroSkipAnimSkipDispatched = true;
-    this.OnAnimReadyForLoadingSkip();
-  }
+  this.OnAnimReadyForLoadingSkip();
   return result;
 }
 
