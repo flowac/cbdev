@@ -1373,7 +1373,8 @@ Start-Sleep -Seconds 60
         $m2Ticks = Get-CpProcessCreationTicks -TargetPid $mp2.Id
         Write-CpManagedGameRecord -RecordPath $bp.ManagedGamePath -GamePid $mp2.Id -StartFileTimeTicks $m2Ticks -ExePath $MockExePath -RunId 't17_stop_order'
         if ([System.IO.File]::Exists($bp.LastManagedExitPath)) { [System.IO.File]::Delete($bp.LastManagedExitPath) }
-        Stop-CpManagedCyberpunkProcess -ExpectedPid $mp2.Id -ExpectedFileTimeTicks $m2Ticks -RecordPath $bp.ManagedGamePath -RunId 't17_stop_order'
+        $stopRes17c = Stop-CpManagedCyberpunkProcess -ExpectedPid $mp2.Id -ExpectedFileTimeTicks $m2Ticks -RecordPath $bp.ManagedGamePath -RunId 't17_stop_order'
+        Assert-Equal $stopRes17c $true '17c Stop-CpManagedCyberpunkProcess must return true after process exits'
         Assert-True ([System.IO.File]::Exists($bp.LastManagedExitPath)) '17c Stop-CpManagedCyberpunkProcess must write last_managed_exit.json'
         Assert-True (-not [System.IO.File]::Exists($bp.ManagedGamePath)) '17c Stop-CpManagedCyberpunkProcess must remove managed_game.json'
         $lmeObj = Get-Content -LiteralPath $bp.LastManagedExitPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1698,6 +1699,180 @@ Remove-CpWarmSessionRecord -BrokerRoot '$bRootEsc'
         Assert-True ($srvProc.WaitForExit(5000)) '21e mock warm server exited cleanly'
         $wsAfter = Get-CpWarmSessionStatus -BrokerRoot $bRoot -RepoName 'cb2076'
         Assert-Equal $wsAfter.exists $false '21e warm_gitl_session.json removed after stop'
+
+        # 21f. Synchronous -Action 'stop' barrier with delayed child mock game + active_save_journal.json + immediate cp_lock.ps1 acquire
+        $bRoot21f = Assert-InSandbox (Join-Path $SandboxRoot 't21f_broker')
+        $wt21f    = Assert-InSandbox (Join-Path $SandboxRoot 't21f_wt')
+        $gd21f    = Assert-InSandbox (Join-Path $SandboxRoot 't21f_gd')
+        $sd21f    = Assert-InSandbox (Join-Path $SandboxRoot 't21f_saves')
+        foreach ($d in @($bRoot21f, $wt21f, $gd21f, $sd21f)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        $bp21f = Resolve-CpBrokerPaths -BrokerRoot $bRoot21f
+        $staged21f = Assert-InSandbox (Join-Path $sd21f 'ManualSave-901')
+        [System.IO.Directory]::CreateDirectory($staged21f) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $staged21f 'sav.dat'), 'WARM_STAGED')
+
+        $mockSrv21f = Assert-InSandbox (Join-Path $SandboxRoot 't21f_warm_srv.ps1')
+        $bRoot21fEsc = $bRoot21f.Replace("'", "''")
+        $sd21fEsc    = $sd21f.Replace("'", "''")
+        $mockExeEsc  = $MockExePath.Replace("'", "''")
+        $stagedEsc   = $staged21f.Replace("'", "''")
+        $srvBody21f = @"
+Import-Module '$modPathEsc' -Force
+`$bp = Resolve-CpBrokerPaths -BrokerRoot '$bRoot21fEsc'
+`$child = Start-Process -FilePath '$mockExeEsc' -ArgumentList '30000' -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 120
+`$childTicks = Get-CpProcessCreationTicks -TargetPid `$child.Id
+`$myTicks = Get-CpProcessCreationTicks -TargetPid `$PID
+`$runId = 't21f_run_01'
+Write-CpManagedGameRecord -RecordPath `$bp.ManagedGamePath -GamePid `$child.Id -StartFileTimeTicks `$childTicks -ExePath '$mockExeEsc' -RunId `$runId
+`$startTicks = [int64][DateTime]::UtcNow.Ticks
+Write-CpJsonAtomic -Path `$bp.ActiveJournalPath -Object ([ordered]@{
+    schemaVersion            = 1
+    runId                    = `$runId
+    savedGamesDir            = '$sd21fEsc'
+    stagedSlotName           = 'ManualSave-901'
+    stagedSlotDir            = '$stagedEsc'
+    preExistingVolatileSaves = @()
+    backupZipPath            = ''
+    runStartUtcTicks         = `$startTicks
+    runMaxEndUtcTicks        = (`$startTicks + 6000000000L)
+}) -Depth 6
+Write-CpWarmSessionRecord -BrokerRoot '$bRoot21fEsc' -SessionData @{
+    sessionId           = `$runId
+    journalRunId        = `$runId
+    repoName            = 'cb2079'
+    cetModName          = 'Edgerunners2079Dev'
+    savedGamesDir       = '$sd21fEsc'
+    serverPid           = `$PID
+    serverStartUtcTicks = `$myTicks
+    gamePid             = `$child.Id
+    gameStartUtcTicks   = `$childTicks
+}
+`$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (`$sw.Elapsed.TotalSeconds -lt 15) {
+    `$req = Read-CpNextWarmRequest -BrokerRoot '$bRoot21fEsc'
+    if (`$null -ne `$req -and `$req.action -eq 'stop') {
+        Write-CpWarmResponse -BrokerRoot '$bRoot21fEsc' -RequestId `$req.reqId -ResponseObj @{ ok = `$true; exitCode = 0; stopped = `$true }
+        break
+    }
+    Start-Sleep -Milliseconds 50
+}
+# Simulate delayed child game teardown (~1.2s after writing stop response)
+Start-Sleep -Milliseconds 1200
+`$null = Stop-CpManagedCyberpunkProcess -ExpectedPid `$child.Id -ExpectedFileTimeTicks `$childTicks -RecordPath `$bp.ManagedGamePath -LastManagedExitPath `$bp.LastManagedExitPath -RunId `$runId
+if ([System.IO.Directory]::Exists('$stagedEsc')) { [System.IO.Directory]::Delete('$stagedEsc', `$true) }
+if ([System.IO.File]::Exists(`$bp.ActiveJournalPath)) { [System.IO.File]::Delete(`$bp.ActiveJournalPath) }
+Clear-CpWarmIpcDir -BrokerRoot '$bRoot21fEsc'
+Remove-CpWarmSessionRecord -BrokerRoot '$bRoot21fEsc'
+"@
+        [System.IO.File]::WriteAllText($mockSrv21f, $srvBody21f)
+        $srvProc21f = Start-TrackedPs -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mockSrv21f)
+
+        $ready21f = $false
+        $childPid21f = 0
+        $childTicks21f = [int64]0
+        $wSw21f = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($wSw21f.Elapsed.TotalSeconds -lt 10) {
+            $ws21f = Get-CpWarmSessionStatus -BrokerRoot $bRoot21f -RepoName 'cb2079'
+            if ($ws21f.isLive -and $ws21f.gameAlive -and $ws21f.repoMatches) {
+                $childPid21f = [int]$ws21f.session.gamePid
+                $childTicks21f = [int64]$ws21f.session.gameStartUtcTicks
+                $ready21f = $true
+                break
+            }
+            Start-Sleep -Milliseconds 80
+        }
+        Assert-True $ready21f '21f delayed-child mock warm server must become live'
+
+        $stopSw21f = [System.Diagnostics.Stopwatch]::StartNew()
+        $rStop21f = Send-CpWarmRequest -BrokerRoot $bRoot21f -RepoName 'cb2079' -Action 'stop' -WaitTimeoutSec 15
+        $stopSw21f.Stop()
+        Assert-Equal $rStop21f.ExitCode 0 "21f Stop request failed: $($rStop21f.Error)"
+        Assert-True ($stopSw21f.ElapsedMilliseconds -ge 900) "21f Stop must wait for delayed child teardown (elapsed=$($stopSw21f.ElapsedMilliseconds)ms)"
+        Assert-Equal (Test-CpProcessAliveExact -TargetPid $childPid21f -ExpectedCreationTicks $childTicks21f) $false '21f child mock game must have exited before Stop returns'
+        Assert-True (-not [System.IO.File]::Exists($bp21f.WarmSessionPath)) '21f warm_gitl_session.json must be absent when Stop returns'
+        Assert-True (-not [System.IO.File]::Exists($bp21f.ActiveJournalPath)) '21f active_save_journal.json must be absent when Stop returns'
+        Assert-True (-not [System.IO.File]::Exists($bp21f.ManagedGamePath)) '21f managed_game.json must be absent when Stop returns'
+        Assert-True ($srvProc21f.WaitForExit(1000)) '21f mock warm server must already be exited'
+
+        $rNext21f = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt21f, '-BrokerRoot', $bRoot21f, '-GameDir', $gd21f, '-SavedGamesDir', $sd21f, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'POST_STOPWARM_OK')
+        Assert-Equal $rNext21f.ExitCode 0 "21f immediately-chained cp_lock run must exit 0 (stderr=$($rNext21f.Stderr))"
+        Assert-True (-not [System.IO.File]::Exists($bp21f.HumanActivityPath)) '21f human_activity.json must NOT be stamped after StopWarm'
+
+        # 21g. Stop-CpManagedCyberpunkProcess preserves managed_game.json if process remains alive,
+        #      and Send-CpWarmRequest -Action 'stop' fails closed (exit 23) if owned journal is orphaned
+        $mgAlive21g = Assert-InSandbox (Join-Path $bRoot21f 'state\managed_game_alive_21g.json')
+        $lmeAlive21g = Assert-InSandbox (Join-Path $bRoot21f 'state\last_managed_exit_21g.json')
+        $selfTicks21g = Get-CpProcessCreationTicks -TargetPid $PID
+        Write-CpManagedGameRecord -RecordPath $mgAlive21g -GamePid $PID -StartFileTimeTicks $selfTicks21g -ExePath 'powershell.exe' -RunId 't21g_alive'
+        $stopAliveRes = Stop-CpManagedCyberpunkProcess -ExpectedPid $PID -ExpectedFileTimeTicks $selfTicks21g -RecordPath $mgAlive21g -LastManagedExitPath $lmeAlive21g -RunId 't21g_alive' 3>$null
+        Assert-Equal $stopAliveRes $false '21g Stop-CpManagedCyberpunkProcess must return false when process stays alive'
+        Assert-True ([System.IO.File]::Exists($mgAlive21g)) '21g managed_game.json must be preserved when process stays alive'
+        Assert-True (-not [System.IO.File]::Exists($lmeAlive21g)) '21g last_managed_exit.json must NOT be written while process stays alive'
+
+        $bRoot21g = Assert-InSandbox (Join-Path $SandboxRoot 't21g_broker')
+        $sd21g    = Assert-InSandbox (Join-Path $SandboxRoot 't21g_saves')
+        [System.IO.Directory]::CreateDirectory($bRoot21g) | Out-Null
+        [System.IO.Directory]::CreateDirectory($sd21g) | Out-Null
+        $bp21g = Resolve-CpBrokerPaths -BrokerRoot $bRoot21g
+        $mockSrv21g = Assert-InSandbox (Join-Path $SandboxRoot 't21g_orphan_srv.ps1')
+        $bRoot21gEsc = $bRoot21g.Replace("'", "''")
+        $sd21gEsc    = $sd21g.Replace("'", "''")
+        $srvBody21g = @"
+Import-Module '$modPathEsc' -Force
+`$bp = Resolve-CpBrokerPaths -BrokerRoot '$bRoot21gEsc'
+`$myTicks = Get-CpProcessCreationTicks -TargetPid `$PID
+`$runId = 't21g_orphan_run'
+`$startTicks = [int64][DateTime]::UtcNow.Ticks
+Write-CpJsonAtomic -Path `$bp.ActiveJournalPath -Object ([ordered]@{
+    schemaVersion            = 1
+    runId                    = `$runId
+    savedGamesDir            = '$sd21gEsc'
+    stagedSlotName           = 'ManualSave-902'
+    stagedSlotDir            = (Join-Path '$sd21gEsc' 'ManualSave-902')
+    preExistingVolatileSaves = @()
+    backupZipPath            = ''
+    runStartUtcTicks         = `$startTicks
+    runMaxEndUtcTicks        = (`$startTicks + 6000000000L)
+}) -Depth 6
+Write-CpWarmSessionRecord -BrokerRoot '$bRoot21gEsc' -SessionData @{
+    sessionId           = `$runId
+    journalRunId        = `$runId
+    repoName            = 'cb2079'
+    cetModName          = 'Edgerunners2079Dev'
+    savedGamesDir       = '$sd21gEsc'
+    serverPid           = `$PID
+    serverStartUtcTicks = `$myTicks
+    gamePid             = `$PID
+    gameStartUtcTicks   = `$myTicks
+}
+`$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (`$sw.Elapsed.TotalSeconds -lt 10) {
+    `$req = Read-CpNextWarmRequest -BrokerRoot '$bRoot21gEsc'
+    if (`$null -ne `$req -and `$req.action -eq 'stop') {
+        Write-CpWarmResponse -BrokerRoot '$bRoot21gEsc' -RequestId `$req.reqId -ResponseObj @{ ok = `$true; exitCode = 0; stopped = `$true }
+        break
+    }
+    Start-Sleep -Milliseconds 50
+}
+Remove-CpWarmSessionRecord -BrokerRoot '$bRoot21gEsc'
+# Intentionally leave active_save_journal.json behind to prove fail-closed exit 23
+"@
+        [System.IO.File]::WriteAllText($mockSrv21g, $srvBody21g)
+        $srvProc21g = Start-TrackedPs -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mockSrv21g)
+        $ready21g = $false
+        $wSw21g = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($wSw21g.Elapsed.TotalSeconds -lt 10) {
+            $ws21g = Get-CpWarmSessionStatus -BrokerRoot $bRoot21g -RepoName 'cb2079'
+            if ($ws21g.isLive -and $ws21g.repoMatches) { $ready21g = $true; break }
+            Start-Sleep -Milliseconds 80
+        }
+        Assert-True $ready21g '21g orphan-journal mock server must become live'
+        $rStop21g = Send-CpWarmRequest -BrokerRoot $bRoot21g -RepoName 'cb2079' -Action 'stop' -WaitTimeoutSec 10
+        Assert-Equal $rStop21g.ExitCode 23 "21g orphaned journal on StopWarm must fail closed exit 23 (err=$($rStop21g.Error))"
+        Assert-True ($srvProc21g.WaitForExit(2000)) '21g orphan-journal mock server exited'
     }
 
     # -----------------------------------------------------------------------

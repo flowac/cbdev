@@ -586,7 +586,8 @@ function Stop-CpManagedCyberpunkProcess {
         [Parameter(Mandatory = $true)][string]$RecordPath,
         [string]$Reason = 'managed cleanup',
         [string]$LastManagedExitPath = '',
-        [string]$RunId = ''
+        [string]$RunId = '',
+        [int]$WaitTimeoutSec = 15
     )
     $p = $null
     try {
@@ -600,8 +601,18 @@ function Stop-CpManagedCyberpunkProcess {
         if ($ExpectedFileTimeTicks -gt 0 -and $actualTicks -ne $ExpectedFileTimeTicks) {
             throw "Refusing to stop PID ${ExpectedPid}: start_time_utc_ticks mismatch (expected $ExpectedFileTimeTicks, got $actualTicks)."
         }
-        try { Stop-Process -Id $ExpectedPid -Force -ErrorAction SilentlyContinue } catch {}
-        try { Wait-Process -Id $ExpectedPid -Timeout 15 -ErrorAction SilentlyContinue } catch {}
+        if ($ExpectedPid -ne $PID) {
+            $effTimeout = [Math]::Max(1, $WaitTimeoutSec)
+            try { Stop-Process -Id $ExpectedPid -Force -ErrorAction SilentlyContinue } catch {}
+            try { Wait-Process -Id $ExpectedPid -Timeout $effTimeout -ErrorAction SilentlyContinue } catch {}
+        } else {
+            Write-Warning ("Refusing to self-terminate current process PID {0} ({1})." -f $ExpectedPid, $Reason)
+        }
+    }
+    $stillAlive = Test-CpProcessAliveExact -TargetPid $ExpectedPid -ExpectedCreationTicks $ExpectedFileTimeTicks
+    if ($stillAlive) {
+        Write-Warning ("Managed process PID {0} is still alive after stop attempt ({1}); preserving managed_game.json." -f $ExpectedPid, $Reason)
+        return $false
     }
     $effLmePath = $LastManagedExitPath
     if ([string]::IsNullOrWhiteSpace($effLmePath) -and -not [string]::IsNullOrWhiteSpace($RecordPath)) {
@@ -617,6 +628,7 @@ function Stop-CpManagedCyberpunkProcess {
         } catch {}
     }
     Remove-CpManagedGameRecord -RecordPath $RecordPath
+    return $true
 }
 
 function Write-CpLastManagedExit {
@@ -1967,6 +1979,16 @@ function Send-CpWarmRequest {
         [System.IO.Directory]::CreateDirectory($bp.WarmIpcDir) | Out-Null
     }
 
+    # Capture warm session ownership metadata before issuing request (used for synchronous -Action 'stop' barrier)
+    $capSrvPid       = [int](Get-CpJsonProp $st.session 'serverPid' 0)
+    $capSrvTicks     = [int64](Get-CpJsonProp $st.session 'serverStartUtcTicks' 0)
+    $capGamePid      = [int](Get-CpJsonProp $st.session 'gamePid' 0)
+    $capGameTicks    = [int64](Get-CpJsonProp $st.session 'gameStartUtcTicks' 0)
+    $capSessionId    = [string](Get-CpJsonProp $st.session 'sessionId' '')
+    $capJournalRunId = [string](Get-CpJsonProp $st.session 'journalRunId' '')
+    $capSavedGames   = [string](Get-CpJsonProp $st.session 'savedGamesDir' '')
+    $capSavedNorm    = if (-not [string]::IsNullOrWhiteSpace($capSavedGames)) { Normalize-CpFullDir $capSavedGames } else { '' }
+
     $nowTicks = [int64][DateTime]::UtcNow.Ticks
     $guid8 = [Guid]::NewGuid().ToString('N').Substring(0, 8)
     $reqId = ("{0:D20}_{1}_{2}" -f $nowTicks, $PID, $guid8)
@@ -1987,6 +2009,8 @@ function Send-CpWarmRequest {
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $effWait = [Math]::Max(5, $WaitTimeoutSec)
+    $stopAckResp = $null
+    $stopAcked = $false
     while ($sw.Elapsed.TotalSeconds -lt $effWait) {
         if ([System.IO.File]::Exists($resPath)) {
             $resObj = $null
@@ -2004,7 +2028,12 @@ function Send-CpWarmRequest {
             }
             $rc = [int](Get-CpJsonProp $resObj 'exitCode' 0)
             $errMsg = [string](Get-CpJsonProp $resObj 'error' '')
-            return [ordered]@{ ExitCode = $rc; Error = $errMsg; Response = $resObj }
+            if ($Action -ne 'stop' -or $rc -ne 0) {
+                return [ordered]@{ ExitCode = $rc; Error = $errMsg; Response = $resObj }
+            }
+            $stopAckResp = $resObj
+            $stopAcked = $true
+            break
         }
         if ([System.IO.File]::Exists($bp.HumanPausePath)) {
             Remove-CpFileWithRetry -Path $reqPath
@@ -2019,11 +2048,101 @@ function Send-CpWarmRequest {
             if ([System.IO.File]::Exists($resPath)) { continue }
             Remove-CpFileWithRetry -Path $reqPath
             if ($Action -eq 'stop') {
-                return [ordered]@{ ExitCode = 0; Error = ''; Response = [pscustomobject]@{ ok = $true; exitCode = 0; stopped = $true } }
+                $stopAckResp = [pscustomobject]@{ ok = $true; exitCode = 0; stopped = $true }
+                $stopAcked = $true
+                break
             }
             return [ordered]@{ ExitCode = 1; Error = 'Warm GITL server exited before completing request.'; Response = $null }
         }
         Start-Sleep -Milliseconds 150
+    }
+
+    if ($Action -eq 'stop' -and $stopAcked) {
+        $bothDeadAtMs = [long]-1
+        $srvAlive = $true
+        $gameAlive = $true
+        $sessOwned = $true
+        $journalOwned = $false
+        while ($sw.Elapsed.TotalSeconds -lt $effWait) {
+            if ([System.IO.File]::Exists($bp.HumanPausePath)) {
+                return [ordered]@{
+                    ExitCode = 20
+                    Error    = ("Blocked by HUMAN_PAUSE ({0}) while waiting for warm teardown." -f $bp.HumanPausePath)
+                    Response = $stopAckResp
+                }
+            }
+
+            $srvAlive = ($capSrvPid -gt 0) -and (Test-CpProcessAliveExact -TargetPid $capSrvPid -ExpectedCreationTicks $capSrvTicks)
+            $gameAlive = ($capGamePid -gt 0) -and (Test-CpProcessAliveExact -TargetPid $capGamePid -ExpectedCreationTicks $capGameTicks)
+
+            $sessOwned = $false
+            if ([System.IO.File]::Exists($bp.WarmSessionPath)) {
+                try {
+                    $wsCur = Get-Content -LiteralPath $bp.WarmSessionPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $wsPid = [int](Get-CpJsonProp $wsCur 'serverPid' 0)
+                    $wsSid = [string](Get-CpJsonProp $wsCur 'sessionId' '')
+                    if (($capSrvPid -gt 0 -and $wsPid -eq $capSrvPid) -or (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $wsSid.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase))) {
+                        $sessOwned = $true
+                    }
+                } catch {
+                    # Treat unreadable mid-delete/replace file as still present until next poll
+                    $sessOwned = $true
+                }
+            }
+
+            $journalOwned = $false
+            if ([System.IO.File]::Exists($bp.ActiveJournalPath)) {
+                try {
+                    $jCur = Get-Content -LiteralPath $bp.ActiveJournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $jRunId = [string](Get-CpJsonProp $jCur 'runId' '')
+                    $jSgRaw = [string](Get-CpJsonProp $jCur 'savedGamesDir' '')
+                    $jSgNorm = if (-not [string]::IsNullOrWhiteSpace($jSgRaw)) { Normalize-CpFullDir $jSgRaw } else { '' }
+                    $jStartTicks = [int64](Get-CpJsonProp $jCur 'runStartUtcTicks' 0)
+                    if ((-not [string]::IsNullOrWhiteSpace($capJournalRunId) -and $jRunId.Equals($capJournalRunId, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                        (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $jRunId.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                        (-not [string]::IsNullOrWhiteSpace($capSavedNorm) -and -not [string]::IsNullOrWhiteSpace($jSgNorm) -and $jSgNorm.Equals($capSavedNorm, [System.StringComparison]::OrdinalIgnoreCase) -and $jStartTicks -gt 0 -and $jStartTicks -le $nowTicks)) {
+                        $journalOwned = $true
+                    }
+                } catch {
+                    # Treat unreadable mid-delete/replace journal as still present until next poll
+                    $journalOwned = $true
+                }
+            }
+
+            if (-not $srvAlive -and -not $gameAlive -and -not $sessOwned -and -not $journalOwned) {
+                return [ordered]@{ ExitCode = 0; Error = ''; Response = $stopAckResp }
+            }
+
+            if (-not $srvAlive -and -not $gameAlive) {
+                if ($bothDeadAtMs -lt 0) {
+                    $bothDeadAtMs = $sw.ElapsedMilliseconds
+                } elseif (($sw.ElapsedMilliseconds - $bothDeadAtMs) -ge 1500) {
+                    if ($journalOwned) {
+                        return [ordered]@{
+                            ExitCode = 23
+                            Error    = ("Warm teardown failed closed: server PID {0} and game PID {1} exited, but owned active_save_journal.json remains at '{2}'." -f $capSrvPid, $capGamePid, $bp.ActiveJournalPath)
+                            Response = $stopAckResp
+                        }
+                    }
+                    if ($sessOwned) {
+                        return [ordered]@{
+                            ExitCode = 1
+                            Error    = ("Warm teardown failed closed: server PID {0} and game PID {1} exited, but owned warm_gitl_session.json remains at '{2}'." -f $capSrvPid, $capGamePid, $bp.WarmSessionPath)
+                            Response = $stopAckResp
+                        }
+                    }
+                }
+            } else {
+                $bothDeadAtMs = [long]-1
+            }
+
+            Start-Sleep -Milliseconds 150
+        }
+        return [ordered]@{
+            ExitCode = 1
+            Error    = ("Timed out after {0}s waiting for warm teardown (serverAlive={1}, gameAlive={2}, sessionOwned={3}, journalOwned={4})." -f $effWait, $srvAlive, $gameAlive, $sessOwned, $journalOwned)
+            Response = $stopAckResp
+        }
     }
 
     Remove-CpFileWithRetry -Path $reqPath
