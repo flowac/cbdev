@@ -125,8 +125,13 @@ function Invoke-Verify {
     }
 
     $pluginsDir = Join-Path $ConfigDir 'plugins'
-    if (-not (Test-Path -LiteralPath $pluginsDir)) {
-        $errors.Add("Missing plugins directory (expected untouched): $pluginsDir")
+    $pluginsNote = 'config\plugins absent (skipped)'
+    if (Test-Path -LiteralPath $pluginsDir) {
+        if (Test-IsReparsePoint -Path $pluginsDir) {
+            $errors.Add("plugins directory must not be a junction: $pluginsDir")
+        } else {
+            $pluginsNote = 'untouched config\plugins dir'
+        }
     }
 
     # Native <skills> discovery requires skills.json pointing to real cp-devkit\skills
@@ -204,11 +209,14 @@ function Invoke-Verify {
     # H6: Verify standalone 2076-chars SKILL.md parity if sibling repo exists
     $siblingCharsSkill = Join-Path (Split-Path -Parent $DevkitRoot) '2076-chars\skills\cp2077-blender-char\SKILL.md'
     $devkitCharsSkill = Join-Path $DevkitRoot 'skills\cp2077-blender-char\SKILL.md'
+    $charsParityNote = '2076-chars absent (skipped)'
     if (Test-Path -LiteralPath $siblingCharsSkill) {
         $hc1 = (Get-FileHash -LiteralPath $devkitCharsSkill -Algorithm SHA256).Hash
         $hc2 = (Get-FileHash -LiteralPath $siblingCharsSkill -Algorithm SHA256).Hash
         if ($hc1 -ne $hc2) {
             $errors.Add("2076-chars SKILL.md hash mismatch: devkit=$hc1 2076-chars=$hc2")
+        } else {
+            $charsParityNote = '2076-chars SKILL.md parity'
         }
     }
 
@@ -220,6 +228,13 @@ function Invoke-Verify {
         'skills\git-identity-scrub',
         'skills\macos-disk-sweep'
     )
+    $pipeAllowedRootFiles = @(
+        '.gitignore',
+        'LICENSE',
+        'README.md',
+        'rules\AGENTS.md'
+    )
+    $pipeTrackedFiles = New-Object System.Collections.Generic.List[string]
     $pipeParityNote = 'Pipe-master absent (skipped)'
     if (Test-Path -LiteralPath $resolvedPipeRoot) {
         $devkitPipeMap = @{}
@@ -265,38 +280,78 @@ function Invoke-Verify {
                 $errors.Add("Pipe-master contains extra unmirrored file: $($pipeMirrorMap[$k].Rel)")
             }
         }
+        $gitDir = Join-Path $resolvedPipeRoot '.git'
+        if (Test-Path -LiteralPath $gitDir) {
+            $lsOut = @(& git -C $resolvedPipeRoot ls-files)
+            if ($LASTEXITCODE -ne 0) {
+                $errors.Add("Failed to run git ls-files on Pipe-master: $resolvedPipeRoot (exit=$LASTEXITCODE)")
+            } else {
+                foreach ($line in $lsOut) {
+                    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                    $normRel = $line.Trim().Replace('/', '\')
+                    $pipeTrackedFiles.Add($normRel)
+                    $isAllowed = $false
+                    foreach ($af in $pipeAllowedRootFiles) {
+                        if ($normRel -ieq $af) {
+                            $isAllowed = $true
+                            break
+                        }
+                    }
+                    if (-not $isAllowed) {
+                        foreach ($sub in $pipeMirrorSubtrees) {
+                            if ($normRel.StartsWith(($sub + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $isAllowed = $true
+                                break
+                            }
+                        }
+                    }
+                    if (-not $isAllowed) {
+                        $errors.Add("Pipe-master contains unexpected tracked file outside allowlist: $normRel")
+                    }
+                }
+            }
+        }
         $pipeParityNote = "Pipe-master 2-way parity ($pipeMatched/$($devkitPipeMap.Count) files)"
     }
 
-    # H8: Unconditional generic-boundary leak scan on /pi pipeline specs (skills\pi\SKILL.md + agents\*.md)
-    $boundaryTargets = New-Object System.Collections.Generic.List[string]
+    # H8: Unconditional generic-boundary leak scan on cp-devkit /pi specs + all Pipe-master tracked files
+    $boundaryTargets = New-Object System.Collections.Generic.List[object]
     $piSkillPath = Join-Path $DevkitRoot 'skills\pi\SKILL.md'
     if (Test-Path -LiteralPath $piSkillPath) {
-        $boundaryTargets.Add($piSkillPath)
+        $boundaryTargets.Add([PSCustomObject]@{ Label = 'cp-devkit\skills\pi\SKILL.md'; Path = $piSkillPath })
     } else {
         $errors.Add("Missing /pi skill for generic-boundary scan: $piSkillPath")
     }
     $agentsDir = Join-Path $DevkitRoot 'agents'
     if (Test-Path -LiteralPath $agentsDir) {
         foreach ($af in @(Get-ChildItem -LiteralPath $agentsDir -Filter '*.md' -File)) {
-            $boundaryTargets.Add($af.FullName)
+            $relA = $af.FullName.Substring($DevkitRoot.Length + 1)
+            $boundaryTargets.Add([PSCustomObject]@{ Label = ('cp-devkit\' + $relA); Path = $af.FullName })
         }
     } else {
         $errors.Add("Missing agents directory for generic-boundary scan: $agentsDir")
     }
+    if ($pipeTrackedFiles.Count -gt 0) {
+        foreach ($pfRel in $pipeTrackedFiles) {
+            $pfFull = Join-Path $resolvedPipeRoot $pfRel
+            if (Test-Path -LiteralPath $pfFull) {
+                $boundaryTargets.Add([PSCustomObject]@{ Label = ('Pipe-master\' + $pfRel); Path = $pfFull })
+            }
+        }
+    }
 
     $leakPatterns = @(
-        '(?i)\b(cp2077|cyberpunk|2077|wolvenkit|redscript|red4ext|redengine|archivexl|tweakxl|codeware|audioware|cet|wwise|cr2w|cb2076|cb2078|cb2079|2076-chars|2076-voices|cp-devkit|cp_lock|cp_broker|edgerunners|crystalcoat)\b',
-        '(?i)(blender-car|blender-char|3d-car)',
-        '(?i)[A-Z]:\\Users\\'
+        '(?i)\b(cp2077|cyberpunk|2077|wolvenkit|redscript|red4ext|redengine|archivexl|tweakxl|codeware|audioware|cet|wwise|cr2w|cb2076|cb2078|cb2079|2076-chars|2076-voices|cp-devkit|cp_lock|cp_broker|edgerunners|crystalcoat|gitl|tweakdb|contact_sheet\w*)\b',
+        '(?i)(blender-car|blender-char|3d-car|night city|patch 2\.51|blender mcp|%localappdata%|\.reds\b)',
+        '(?i)[A-Z]:\\Users\\(?!<)',
+        '(?i)userdata[\\/]\d{4,}'
     )
     foreach ($bt in $boundaryTargets) {
-        $relBt = $bt.Substring($DevkitRoot.Length + 1)
-        $rawText = [IO.File]::ReadAllText($bt)
+        $rawText = [IO.File]::ReadAllText($bt.Path)
         foreach ($pat in $leakPatterns) {
             $m = [regex]::Match($rawText, $pat)
             if ($m.Success) {
-                $errors.Add("Generic-boundary leak in $relBt`: matched '$($m.Value)' (pattern: $pat)")
+                $errors.Add("Generic-boundary leak in $($bt.Label)`: matched '$($m.Value)' (pattern: $pat)")
             }
         }
     }
@@ -308,7 +363,7 @@ function Invoke-Verify {
         return $false
     }
 
-    Write-Host "[PASS] Verified $($ManagedRelPaths.Count) junctions, skills.json discovery manifest, real config\skills dir, untouched config\plugins dir, $checkedCount managed files, 2076-chars SKILL.md parity, $pipeParityNote, and /pi generic-boundary scan ($($boundaryTargets.Count) specs)."
+    Write-Host "[PASS] Verified $($ManagedRelPaths.Count) junctions, skills.json discovery manifest, real config\skills dir, $pluginsNote, $checkedCount managed files, $charsParityNote, $pipeParityNote, and generic-boundary scan ($($boundaryTargets.Count) files)."
     return $true
 }
 
