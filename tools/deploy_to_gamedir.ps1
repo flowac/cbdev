@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Canonical unified deployment script hosted in cp-devkit\tools\deploy_to_gamedir.ps1.
-    Mirrors r6\scripts\<ModFolderName> and r6\tweaks\<ModFolderName>, syncs allowlisted
+    Mirrors r6\scripts\<ModFolderName>, r6\tweaks\<ModFolderName>, and optional r6\audioware\<ModFolderName>
+    (only when the source folder exists), syncs allowlisted
     <ArchivePrefix>*.archive and <ArchivePrefix>*.xl files (skipping unchanged SHA-256),
     removes stale <ArchivePrefix>*.archive and <ArchivePrefix>*.xl files without touching
     other mods, copies only init.lua + scenarios.lua into the CET dev harness folder while
@@ -539,15 +540,18 @@ Invoke-DeployBrokerGuards
 
 $DstScriptsParent = Join-Path (Join-Path $GameFull 'r6') 'scripts'
 $DstTweaksParent  = Join-Path (Join-Path $GameFull 'r6') 'tweaks'
+$DstAudiowareParent = Join-Path (Join-Path $GameFull 'r6') 'audioware'
 $DstArchiveDir    = Join-Path (Join-Path (Join-Path $GameFull 'archive') 'pc') 'mod'
 $DstCetParent     = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $GameFull 'bin') 'x64') 'plugins') 'cyber_engine_tweaks') 'mods'
 
 $DstScriptsDir = Join-Path $DstScriptsParent $ModFolderName
 $DstTweaksDir  = Join-Path $DstTweaksParent $ModFolderName
+$DstAudiowareDir = Join-Path $DstAudiowareParent $ModFolderName
 $DstCetDir     = Join-Path $DstCetParent $CetModName
 
 Assert-StrictChildDir -ParentDir $DstScriptsParent -ChildDir $DstScriptsDir -Label 'r6/scripts'
 Assert-StrictChildDir -ParentDir $DstTweaksParent -ChildDir $DstTweaksDir -Label 'r6/tweaks'
+Assert-StrictChildDir -ParentDir $DstAudiowareParent -ChildDir $DstAudiowareDir -Label 'r6/audioware'
 Assert-StrictChildDir -ParentDir $DstCetParent -ChildDir $DstCetDir -Label 'CET mods'
 
 $markerPath = Join-Path $GameFull (".cp_deployed_marker_{0}.json" -f $ModFolderName)
@@ -560,6 +564,7 @@ if ($Uninstall) {
     $removeTargets = New-Object System.Collections.ArrayList
     if ([System.IO.Directory]::Exists($DstScriptsDir)) { [void]$removeTargets.Add(@{ Kind = 'Dir'; Path = $DstScriptsDir }) }
     if ([System.IO.Directory]::Exists($DstTweaksDir))  { [void]$removeTargets.Add(@{ Kind = 'Dir'; Path = $DstTweaksDir }) }
+    if ([System.IO.Directory]::Exists($DstAudiowareDir)) { [void]$removeTargets.Add(@{ Kind = 'AudiowareDir'; Path = $DstAudiowareDir }) }
     if ([System.IO.Directory]::Exists($DstArchiveDir)) {
         $uArch = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter ($ArchivePrefix + '*.archive') -File -ErrorAction SilentlyContinue)
         $uXls  = @(Get-ChildItem -LiteralPath $DstArchiveDir -Filter ($ArchivePrefix + '*.xl') -File -ErrorAction SilentlyContinue)
@@ -595,6 +600,10 @@ if ($Uninstall) {
                 [System.IO.Directory]::Delete($t.Path, $true)
                 $removedCount++
             }
+        } elseif ($t.Kind -eq 'AudiowareDir') {
+            if (Remove-DirectorySafe -ParentDir $DstAudiowareParent -TargetDir $t.Path -Label 'r6/audioware') {
+                $removedCount++
+            }
         } elseif ($t.Kind -eq 'CetDir') {
             if (Remove-DirectorySafe -ParentDir $DstCetParent -TargetDir $t.Path -Label 'CET mods') {
                 $removedCount++
@@ -620,6 +629,7 @@ if (-not [System.IO.Directory]::Exists($SourceFull)) {
 
 $SrcScriptsDir = Join-Path (Join-Path (Join-Path $SourceFull 'r6') 'scripts') $ModFolderName
 $SrcTweaksDir  = Join-Path (Join-Path (Join-Path $SourceFull 'r6') 'tweaks') $ModFolderName
+$SrcAudiowareDir = Join-Path (Join-Path (Join-Path $SourceFull 'r6') 'audioware') $ModFolderName
 $SrcArchiveDir = Join-Path (Join-Path (Join-Path $SourceFull 'archive') 'pc') 'mod'
 $SrcCetDir     = Join-Path (Join-Path $SourceFull 'tools') 'cet_dev_harness'
 
@@ -712,7 +722,8 @@ $allowNameSet = New-Object 'System.Collections.Generic.HashSet[string]' ([String
 
 foreach ($pair in @(
     @{ Root = $SrcScriptsDir; DstRoot = $DstScriptsDir; Tag = "scripts/$ModFolderName" },
-    @{ Root = $SrcTweaksDir;  DstRoot = $DstTweaksDir;  Tag = "tweaks/$ModFolderName" }
+    @{ Root = $SrcTweaksDir;  DstRoot = $DstTweaksDir;  Tag = "tweaks/$ModFolderName" },
+    @{ Root = $SrcAudiowareDir; DstRoot = $DstAudiowareDir; Tag = "audioware/$ModFolderName" }
 )) {
     if ([System.IO.Directory]::Exists($pair.Root)) {
         [void]$expectedDstDirs.Add($pair.DstRoot)
@@ -900,6 +911,10 @@ if ([System.IO.Directory]::Exists($SrcScriptsDir)) {
 }
 if ([System.IO.Directory]::Exists($SrcTweaksDir)) {
     Invoke-RobocopyMirror -SrcDir $SrcTweaksDir -DstDir $DstTweaksDir
+    $copiedCount++
+}
+if ([System.IO.Directory]::Exists($SrcAudiowareDir)) {
+    Invoke-RobocopyMirror -SrcDir $SrcAudiowareDir -DstDir $DstAudiowareDir
     $copiedCount++
 }
 

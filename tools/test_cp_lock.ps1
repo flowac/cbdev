@@ -772,7 +772,57 @@ Start-Sleep -Seconds 60
             Assert-True (-not [System.IO.Directory]::Exists($incCetDir)) 'Incompatible *Dev CET dir fully removed'
         }
 
-        # 9h. Repo-specific -Uninstall removes full *Dev CET dir too
+        # 9g2. Optional r6/audioware/<ModFolderName> mirror: SHA-256 manifest, skip, stale pruning, -DryRun no-op
+        $srcAudio  = Assert-InSandbox (Join-Path $src 'r6\audioware\TestMod')
+        $srcAudioSub = Join-Path $srcAudio 'sfx'
+        $dstAudio  = Join-Path $gd 'r6\audioware\TestMod'
+        $dstAudioOther = Join-Path $gd 'r6\audioware\OtherAudioMod'
+        [System.IO.Directory]::CreateDirectory($srcAudioSub) | Out-Null
+        [System.IO.Directory]::CreateDirectory($dstAudioOther) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $srcAudio 'audios.yml'), "version: 1.0.0`nsfx:`n  horn: sfx/horn.ogg`n")
+        [System.IO.File]::WriteAllText((Join-Path $srcAudioSub 'horn.ogg'), 'OGG_V1')
+        [System.IO.File]::WriteAllText((Join-Path $dstAudioOther 'keep.ogg'), 'OTHER_AUDIO_KEEP')
+
+        $rAw1 = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
+        Assert-Equal $rAw1.ExitCode 0 "Audioware deploy 1 failed: $($rAw1.Stderr)"
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstAudio 'audios.yml'))) 'audios.yml mirrored to r6/audioware/TestMod'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstAudio 'sfx\horn.ogg'))) 'sfx/horn.ogg mirrored to r6/audioware/TestMod'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstAudioOther 'keep.ogg'))) 'Other mod under r6/audioware preserved'
+
+        $rAwSkip = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
+        Assert-True ($rAwSkip.Stdout -match 'DEPLOY_SKIPPED') 'Unchanged audioware payload must DEPLOY_SKIPPED'
+
+        Start-Sleep -Milliseconds 80
+        [System.IO.File]::WriteAllText((Join-Path $srcAudio 'audios.yml'), "version: 1.0.0`nsfx:`n  horn: sfx/horn.ogg`n  horn2: sfx/horn.ogg`n")
+        $rAw2 = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
+        Assert-True ($rAw2.Stdout -match 'DEPLOY_OK') 'audios.yml edit must invalidate marker content_sha256'
+
+        $dstDryContentBefore = Get-Content -LiteralPath (Join-Path $dstAudio 'audios.yml') -Raw
+        [System.IO.File]::WriteAllText((Join-Path $srcAudio 'audios.yml'), "version: 1.0.0`nsfx:`n  changed_only_in_dryrun: sfx/horn.ogg`n")
+        $rAwDry = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList ($baseDepArgs + @('-DryRun'))
+        Assert-Equal $rAwDry.ExitCode 0 'Audioware -DryRun must exit 0'
+        Assert-Equal (Get-Content -LiteralPath (Join-Path $dstAudio 'audios.yml') -Raw) $dstDryContentBefore 'Audioware -DryRun must not write destination files'
+
+        [System.IO.File]::WriteAllText((Join-Path $dstAudio 'stale_extra.ogg'), 'STALE_AUDIO')
+        [System.IO.File]::Delete((Join-Path $dstAudio 'sfx\horn.ogg'))
+        $rAw3 = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList $baseDepArgs
+        Assert-Equal $rAw3.ExitCode 0 "Audioware stale-prune deploy failed: $($rAw3.Stderr)"
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $dstAudio 'stale_extra.ogg'))) 'Stale file in r6/audioware/TestMod pruned by mirror'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstAudio 'sfx\horn.ogg'))) 'Missing file in r6/audioware/TestMod restored by mirror'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dstAudioOther 'keep.ogg'))) 'Other r6/audioware mod still untouched after stale pruning'
+
+        # 9g3. Absent source r6/audioware/<Mod> is a pure no-op for deploy
+        $srcNoAw = Assert-InSandbox (Join-Path $SandboxRoot 't9_noaw_src')
+        $gdNoAw = Assert-InSandbox (Join-Path $SandboxRoot 't9_noaw_gd')
+        [System.IO.Directory]::CreateDirectory((Join-Path $srcNoAw 'r6\scripts\NoAwMod')) | Out-Null
+        [System.IO.Directory]::CreateDirectory((Join-Path $gdNoAw 'r6\audioware\ExistingAudio')) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $gdNoAw 'r6\audioware\ExistingAudio\keep.ogg'), 'KEEP_EXISTING')
+        $rNoAw = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $srcNoAw, '-GameDir', $gdNoAw, '-ModFolderName', 'NoAwMod', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot, '-SavedGamesDir', $sDir, '-CooldownSeconds', '0')
+        Assert-Equal $rNoAw.ExitCode 0 "Absent-source deploy failed: $($rNoAw.Stderr)"
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $gdNoAw 'r6\audioware\NoAwMod'))) 'Absent source r6/audioware/<Mod> must not create destination folder'
+        Assert-True ([System.IO.File]::Exists((Join-Path $gdNoAw 'r6\audioware\ExistingAudio\keep.ogg'))) 'Existing r6/audioware content untouched by absent-source deploy'
+
+        # 9h. Repo-specific -Uninstall removes full *Dev CET dir and r6/audioware/<Mod>
         if ($DeployHasUninstall) {
             [System.IO.Directory]::CreateDirectory($dstCet) | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $dstCet 'db.sqlite3'), 'UNINSTALL_DB')
@@ -782,6 +832,8 @@ Start-Sleep -Seconds 60
             Assert-True (-not [System.IO.Directory]::Exists((Join-Path $gd 'r6\scripts\TestMod'))) 'Mod scripts removed by -Uninstall'
             Assert-True (-not [System.IO.Directory]::Exists($dstCet)) 'Mod *Dev CET dir fully removed by -Uninstall'
             Assert-True ([System.IO.File]::Exists((Join-Path $dstArch 'OtherMod.archive'))) 'OtherMod.archive preserved by -Uninstall'
+            Assert-True (-not [System.IO.Directory]::Exists($dstAudio)) 'r6/audioware/TestMod removed by -Uninstall'
+            Assert-True ([System.IO.File]::Exists((Join-Path $dstAudioOther 'keep.ogg'))) 'Other r6/audioware mod preserved by -Uninstall'
         }
     }
 
