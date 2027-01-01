@@ -94,8 +94,40 @@ function Get-MergedRules {
     return $normalized.TrimEnd() + "`n`n" + $fragment + "`n"
 }
 
+function Get-CanonicalSkillDriftErrors {
+    $driftErrors = New-Object System.Collections.Generic.List[string]
+    $notesPattern = '(?m)^> \*\*Kimi runtime notes:\*\*[^\n]*(?:\n>[^\n]*)*\n(?:\n)?'
+    foreach ($skill in $ManagedSkills) {
+        $canonicalPath = Join-Path $DevkitRoot ('skills\' + $skill + '\SKILL.md')
+        $kimiPath = Join-Path $DevkitRoot ('.kimi\skills\' + $skill + '\SKILL.md')
+        if (-not (Test-Path -LiteralPath $canonicalPath)) {
+            $driftErrors.Add("Missing canonical source skill for drift check: skills/$skill/SKILL.md")
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $kimiPath)) {
+            $driftErrors.Add("Missing Kimi skill source for drift check: .kimi/skills/$skill/SKILL.md")
+            continue
+        }
+        $kimiText = Get-NormalizedText -Text ([IO.File]::ReadAllText($kimiPath))
+        $notesMatches = [regex]::Matches($kimiText, $notesPattern)
+        if ($notesMatches.Count -ne 1) {
+            $driftErrors.Add("Expected exactly one Kimi runtime notes block in .kimi/skills/$skill/SKILL.md (found $($notesMatches.Count)).")
+            continue
+        }
+        $strippedKimi = [regex]::Replace($kimiText, $notesPattern, '').Trim()
+        $canonicalText = (Get-NormalizedText -Text ([IO.File]::ReadAllText($canonicalPath))).Replace('read_file', 'Read').Replace('@verify', 'pi-verify').Trim()
+        if ($strippedKimi -cne $canonicalText) {
+            $driftErrors.Add("Canonical skill drift in .kimi/skills/$skill/SKILL.md (differs from skills/$skill/SKILL.md beyond runtime notes and read_file/@verify tokens).")
+        }
+    }
+    return @($driftErrors.ToArray())
+}
+
 function Invoke-Verify {
     $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($driftErr in @(Get-CanonicalSkillDriftErrors)) {
+        $errors.Add($driftErr)
+    }
     foreach ($skill in $ManagedSkills) {
         $sourceDir = Join-Path $DevkitRoot ('.kimi\skills\' + $skill)
         $targetDir = Join-Path $KimiHome ('skills\' + $skill)
@@ -127,7 +159,7 @@ function Invoke-Verify {
         }
         return $false
     }
-    Write-Host "[PASS] Verified $($ManagedSkills.Count) Kimi skills and one managed Kimi rules block under $KimiHome."
+    Write-Host "[PASS] Verified $($ManagedSkills.Count) Kimi skills (canonical parity and install hash match) and one managed Kimi rules block under $KimiHome."
     return $true
 }
 
@@ -177,6 +209,13 @@ if ($Install) {
     }
     if (-not (Test-Path -LiteralPath $FragmentPath)) {
         throw "Missing canonical Kimi rules fragment: $FragmentPath"
+    }
+    $preInstallDrift = @(Get-CanonicalSkillDriftErrors)
+    if ($preInstallDrift.Count -gt 0) {
+        foreach ($pd in $preInstallDrift) {
+            Write-Host "[FAIL] $pd"
+        }
+        exit 1
     }
 
     Backup-Once

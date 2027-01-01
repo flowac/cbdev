@@ -12,11 +12,23 @@ function Invoke-TestInstaller {
     param(
         [Parameter(Mandatory = $true)][string]$Mode,
         [Parameter(Mandatory = $true)][string]$KimiHome,
-        [Parameter(Mandatory = $true)][string]$BackupDir
+        [Parameter(Mandatory = $true)][string]$BackupDir,
+        [string]$DevkitRoot = $repoRoot,
+        [bool]$ExpectSuccess = $true
     )
-    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer "-$Mode" -DevkitRoot $repoRoot -KimiHome $KimiHome -BackupDir $BackupDir 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Installer mode $Mode failed with exit ${LASTEXITCODE}:`n$($output -join "`n")"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer "-$Mode" -DevkitRoot $DevkitRoot -KimiHome $KimiHome -BackupDir $BackupDir 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($ExpectSuccess -and $code -ne 0) {
+        throw "Installer mode $Mode failed with exit ${code}:`n$($output -join "`n")"
+    }
+    if (-not $ExpectSuccess -and $code -eq 0) {
+        throw "Installer mode $Mode unexpectedly succeeded when failure was expected (DevkitRoot=$DevkitRoot)."
     }
 }
 
@@ -69,7 +81,46 @@ try {
         throw 'Fresh-home rollback left AGENTS.md that did not originally exist.'
     }
 
-    Write-Host '[PASS] install_kimi_config.ps1 install, idempotence, preservation, verify, and rollback tests passed.'
+    $fixtureRoot = Join-Path $tempRoot 'fixture-devkit'
+    foreach ($sub in @('.kimi\skills\cp2077-blender-car', '.kimi\skills\cp2077-blender-char', '.kimi\rules', 'skills\cp2077-blender-car', 'skills\cp2077-blender-char')) {
+        New-Item -ItemType Directory -Path (Join-Path $fixtureRoot $sub) -Force | Out-Null
+    }
+    Copy-Item -LiteralPath (Join-Path $repoRoot '.kimi\rules\AGENTS.md') -Destination (Join-Path $fixtureRoot '.kimi\rules\AGENTS.md') -Force
+    foreach ($s in @('cp2077-blender-car', 'cp2077-blender-char')) {
+        Copy-Item -LiteralPath (Join-Path $repoRoot ".kimi\skills\$s\SKILL.md") -Destination (Join-Path $fixtureRoot ".kimi\skills\$s\SKILL.md") -Force
+        Copy-Item -LiteralPath (Join-Path $repoRoot "skills\$s\SKILL.md") -Destination (Join-Path $fixtureRoot "skills\$s\SKILL.md") -Force
+    }
+    $driftHome = Join-Path $tempRoot 'drift-home'
+    $driftBackup = Join-Path $tempRoot 'drift-backup'
+    Invoke-TestInstaller -Mode Install -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $true
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $true
+
+    $carKimiFixture = Join-Path $fixtureRoot '.kimi\skills\cp2077-blender-car\SKILL.md'
+    Add-Content -LiteralPath $carKimiFixture -Value "`nDRIFTED KIMI-ONLY INSTRUCTION`n" -Encoding ASCII
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $false
+    $installedCar = Join-Path $driftHome 'skills\cp2077-blender-car\SKILL.md'
+    $installedHashBefore = (Get-FileHash -LiteralPath $installedCar -Algorithm SHA256).Hash
+    Invoke-TestInstaller -Mode Install -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $false
+    $installedHashAfter = (Get-FileHash -LiteralPath $installedCar -Algorithm SHA256).Hash
+    if ($installedHashBefore -ne $installedHashAfter) {
+        throw 'Drifted Kimi skill source was installed over the last good installed copy.'
+    }
+
+    Copy-Item -LiteralPath (Join-Path $repoRoot '.kimi\skills\cp2077-blender-car\SKILL.md') -Destination $carKimiFixture -Force
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $true
+
+    $charCanonicalFixture = Join-Path $fixtureRoot 'skills\cp2077-blender-char\SKILL.md'
+    Add-Content -LiteralPath $charCanonicalFixture -Value "`nCANONICAL-ONLY UNPORTED CHANGE`n" -Encoding ASCII
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $false
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'skills\cp2077-blender-char\SKILL.md') -Destination $charCanonicalFixture -Force
+
+    $installedChar = Join-Path $driftHome 'skills\cp2077-blender-char\SKILL.md'
+    Add-Content -LiteralPath $installedChar -Value "`nINSTALLED COPY TAMPER`n" -Encoding ASCII
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $false
+    Invoke-TestInstaller -Mode Install -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $true
+    Invoke-TestInstaller -Mode VerifyOnly -KimiHome $driftHome -BackupDir $driftBackup -DevkitRoot $fixtureRoot -ExpectSuccess $true
+
+    Write-Host '[PASS] install_kimi_config.ps1 install, idempotence, preservation, canonical drift guard, verify, and rollback tests passed.'
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force

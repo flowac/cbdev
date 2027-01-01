@@ -44,7 +44,9 @@ Kimi and Antigravity run side by side:
 
 - Antigravity reads `~/.gemini/config` and the existing `skills/`, `agents/`, and `rules/` junctions.
 - Kimi reads `~/.kimi-code`. Its generic `pi` pipeline and `pi-*` roles are installed from `../Kipe/`; this repo's `.kimi/` supplies only `cp2077-blender-car`, `cp2077-blender-char`, and the domain-rules block.
-- `tools/install_kimi_config.ps1` copies skills, preserves unrelated skills and user rules, merges one marked block in `~/.kimi-code/AGENTS.md`, and never writes to `.gemini`.
+- `tools/install_kimi_config.ps1` copies skills, preserves unrelated skills and the generic `../Kipe` header in `~/.kimi-code/AGENTS.md` (merging only its marked block), and never writes to `.gemini`. Install `../Kipe` (`tools/install_kipe.ps1 -Install`) and this domain layer in either order; each preserves the other's `AGENTS.md` section.
+- **Canonical skill drift guard:** `-VerifyOnly` (and pre-install checks on `-Install`) requires each `.kimi/skills/<name>/SKILL.md` to match canonical `skills/<name>/SKILL.md` after stripping its single `> **Kimi runtime notes:**` block and normalizing `read_file` -> `Read` and `@verify` -> `pi-verify`. `tools/test_kimi_config.ps1` includes negative drift tests on a temp fixture copy.
+- **Kimi `pi` flow:** Fresh per-item `pi-author` workers implement `F1..Fn` items, self-test atomic `Accept` probes, and self-check contact sheets first; `pi-verify` runs once all items are `DONE` as the final sign-off gate (`Gate` checks, final sign-off suite, test-diff audit, adversarial visual QA, failed-only re-gate).
 
 ```powershell
 # Install and verify Kimi domain skills and managed rules
