@@ -1,6 +1,6 @@
 # cp-devkit — Cyberpunk 2077 Multi-Repo Devkit & Portable Agent Config
 
-Single source of truth for portable Antigravity customizations (`skills/`, `agents/`, `rules/`) and shared Cyberpunk 2077 (Patch 2.51) modding infrastructure across sibling repositories (`cb2076`, `cb2078`, `cb2079`, `2076-chars`, `2076-voices`).
+Single source of truth for portable Antigravity customizations (`skills/`, `agents/`, `rules/`), parallel Kimi Code domain additions (`.kimi/`), and shared Cyberpunk 2077 (Patch 2.51) modding infrastructure across sibling repositories (`cb2076`, `cb2078`, `cb2079`, `2076-chars`, `2076-voices`). Antigravity and Kimi installations coexist and use separate runtime directories.
 
 ## Repository Layout
 
@@ -8,7 +8,8 @@ Single source of truth for portable Antigravity customizations (`skills/`, `agen
 | --- | --- |
 | `AGENTS.md` | Agent playbook and guardrails for maintaining `cp-devkit`. |
 | `rules/AGENTS.md` | Global task routing rules for domain skills and `/pi` Swarm pipeline. |
-| `agents/*.md` | Swarm stage agent role specs (`ingest`, `plan`, `red-team`, `author`, `verify`). |
+| `agents/*.md` | Antigravity Swarm stage agent role specs (`ingest`, `plan`, `red-team`, `author`, `verify`). |
+| `.kimi/` | Canonical Kimi-only domain skill copies and mergeable domain rules; installed separately into `~/.kimi-code`. The generic Kimi `pi-*` pipeline comes from `../Kipe/`. |
 | `skills/` | Managed Antigravity skills (`audio-engineering`, `cp2077-blender-car`, `cp2077-blender-char`, `git-identity-scrub`, `macos-disk-sweep`, `pi`). |
 | `docs/TIMESHARE_ARCHITECTURE.md` | OS-kernel multi-agent host timeshare & resource-broker specification (`%LOCALAPPDATA%\cp_broker`). |
 | `docs/REDENGINE_251_QUIRKS.md` | Reusable Cyberpunk 2077 Patch 2.51 REDscript, UI/HUD, thread-safety, ArchiveXL, WolvenKit, rigging, audio, and CET engineering reference. |
@@ -36,3 +37,25 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_config_l
 # Roll back junctions and restore pre-junction backup
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_config_links.ps1 -Rollback
 ```
+
+## Parallel Kimi Code Layout (`~/.kimi-code`)
+
+Kimi and Antigravity run side by side:
+
+- Antigravity reads `~/.gemini/config` and the existing `skills/`, `agents/`, and `rules/` junctions.
+- Kimi reads `~/.kimi-code`. Its generic `pi` pipeline and `pi-*` roles are installed from `../Kipe/`; this repo's `.kimi/` supplies only `cp2077-blender-car`, `cp2077-blender-char`, and the domain-rules block.
+- `tools/install_kimi_config.ps1` copies skills, preserves unrelated skills and user rules, merges one marked block in `~/.kimi-code/AGENTS.md`, and never writes to `.gemini`.
+
+```powershell
+# Install and verify Kimi domain skills and managed rules
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_kimi_config.ps1 -Install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_kimi_config.ps1 -VerifyOnly
+
+# Offline install/idempotence/preservation/rollback tests under %TEMP%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\test_kimi_config.ps1
+
+# Roll back only what the Kimi installer originally backed up
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\install_kimi_config.ps1 -Rollback
+```
+
+After installation, start a new Kimi session or run `/reload`, then use `/skill:cp2077-blender-car`, `/skill:cp2077-blender-char`, and `/skill:pi`.
