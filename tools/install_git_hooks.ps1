@@ -4,9 +4,9 @@
 
 .DESCRIPTION
     Manages .git/hooks/pre-commit invoking cp-devkit/tools/check_repo_hygiene.ps1 -Staged.
-    Defaults strictly to the 5 safe repos (cp-devkit, cb2076, cb2078, 2076-chars, 2076-voices)
-    and unconditionally refuses cb2079 and Pipe-master. Preserves unmanaged custom hooks unless
-    -Force is explicitly supplied.
+    Defaults strictly to the 6 safe repos (cp-devkit, cb2076, cb2078, cb2079, 2076-chars,
+    2076-voices) and unconditionally refuses Pipe-master. Preserves unmanaged custom hooks
+    unless -Force is explicitly supplied.
 
     Strictly 7-bit ASCII, zero BOM, Windows PowerShell 5.1 compatible.
 #>
@@ -28,9 +28,9 @@ if ($VerifyOnly -and $Uninstall) {
 }
 
 $HookMarker = '# cp-devkit-managed-pre-commit: v1'
-$SafeDefaultRepoNames = @('cp-devkit', 'cb2076', 'cb2078', '2076-chars', '2076-voices')
+$SafeDefaultRepoNames = @('cp-devkit', 'cb2076', 'cb2078', 'cb2079', '2076-chars', '2076-voices')
 $RefusedRepoNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($r in @('cb2079', 'Pipe-master')) { [void]$RefusedRepoNames.Add($r) }
+foreach ($r in @('Pipe-master')) { [void]$RefusedRepoNames.Add($r) }
 
 $CheckerScript = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'check_repo_hygiene.ps1'))
 if (-not [System.IO.File]::Exists($CheckerScript)) {

@@ -858,7 +858,7 @@ function New-CpContactSheetPng {
     # Remove pre-existing contact sheets first so re-runs are idempotent and never self-stitch
     foreach ($pf in $allPngs) {
         if ($pf.Name -imatch $prefixRx) {
-            try { $null = Remove-CpFileWithRetry -Path $pf.FullName -MaxAttempts 6 -SleepMs 100 } catch {}
+            try { $null = Remove-CpFileWithRetry -Path $pf.FullName -MaxAttempts 6 -DelayStepMs 100 } catch {}
         }
     }
 

@@ -6,7 +6,8 @@
 .DESCRIPTION
     Runs exclusively inside disposable %TEMP%\cp_hygiene_test_<pid>_<guid8> repositories
     cleaned up deterministically in finally. Never modifies real repositories, <GameDir>,
-    <SavedGames>, ~/.gemini, ~/.kimi-code, cb2079, or Pipe-master.
+    <SavedGames>, ~/.gemini, ~/.kimi-code, or Pipe-master (which remains unconditionally
+    refused by name).
 
     Use -Filter '<wildcard>' to run a single atomic scenario in isolation on retry.
     Strictly 7-bit ASCII, zero BOM, Windows PowerShell 5.1 compatible.
@@ -158,10 +159,12 @@ function Invoke-Hygiene {
     param(
         [string]$RepoDir,
         [switch]$Staged,
+        [switch]$Json,
         [hashtable]$EnvOverrides = @{}
     )
     $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $CheckerScript, '-RepoRoot', $RepoDir)
     if ($Staged) { $argsList += '-Staged' }
+    if ($Json) { $argsList += '-Json' }
     return (Invoke-Proc -FileName 'powershell.exe' -Arguments $argsList -WorkingDir $RepoDir -EnvOverrides $EnvOverrides)
 }
 
@@ -395,7 +398,7 @@ try {
         Assert-True ($rBFail.Combined -match 'size-cap') ("Expected size-cap, got: " + $rBFail.Combined)
     }
 
-    # T09: Non-growing legacy ratchet ceilings (cb2076 4745L/236119B & cb2078 2227L/101328B)
+    # T09: Non-growing legacy ratchet ceilings (cb2076, cb2078, and cb2079 .md + scenarios/*.lua)
     Run-AtomicTest 'T09_LegacyRatchetCeilings' {
         # Helper to build exact N lines and exact B bytes
         function New-ExactContent([int]$Lines, [int]$Bytes) {
@@ -406,33 +409,36 @@ try {
         }
 
         foreach ($spec in @(
-            @{ Repo = 'cb2076'; MaxLines = 4745; MaxBytes = 236119 },
-            @{ Repo = 'cb2078'; MaxLines = 2227; MaxBytes = 101328 }
+            @{ Tag = 'cb2076_lua';   Repo = 'cb2076'; RelPath = 'tools/cet_dev_harness/scenarios.lua';                  MaxLines = 4745; MaxBytes = 236119 },
+            @{ Tag = 'cb2078_lua';   Repo = 'cb2078'; RelPath = 'tools/cet_dev_harness/scenarios.lua';                  MaxLines = 2227; MaxBytes = 101328 },
+            @{ Tag = 'cb2079_arch';  Repo = 'cb2079'; RelPath = 'docs/ARCHITECTURE.md';                                 MaxLines = 232;  MaxBytes = 49452 },
+            @{ Tag = 'cb2079_audio'; Repo = 'cb2079'; RelPath = 'tools/cet_dev_harness/scenarios/audio_probes.lua';     MaxLines = 1747; MaxBytes = 102342 },
+            @{ Tag = 'cb2079_pers';  Repo = 'cb2079'; RelPath = 'tools/cet_dev_harness/scenarios/persistence_probes.lua'; MaxLines = 526; MaxBytes = 29431 }
         )) {
-            $repo = New-TempGitRepo -SubPath ("t09\" + $spec.Repo + "_box\" + $spec.Repo)
-            $rel = 'tools/cet_dev_harness/scenarios.lua'
+            $repo = New-TempGitRepo -SubPath ("t09\" + $spec.Tag + "_box\" + $spec.Repo)
+            $rel = $spec.RelPath
 
             # Exact ceiling passes
             Write-RepoText -RepoDir $repo -RelPath $rel -Content (New-ExactContent $spec.MaxLines $spec.MaxBytes)
             $rExact = Invoke-Hygiene -RepoDir $repo
-            Assert-Equal $rExact.ExitCode 0 ("Exact ratchet ceiling for $($spec.Repo) must pass: " + $rExact.Combined)
+            Assert-Equal $rExact.ExitCode 0 ("Exact ratchet ceiling for $($spec.Tag) must pass: " + $rExact.Combined)
 
             # Shrinking passes
             Write-RepoText -RepoDir $repo -RelPath $rel -Content (New-ExactContent ($spec.MaxLines - 5) ($spec.MaxBytes - 50))
             $rShrink = Invoke-Hygiene -RepoDir $repo
-            Assert-Equal $rShrink.ExitCode 0 ("Shrinking under ratchet for $($spec.Repo) must pass: " + $rShrink.Combined)
+            Assert-Equal $rShrink.ExitCode 0 ("Shrinking under ratchet for $($spec.Tag) must pass: " + $rShrink.Combined)
 
             # +1 line (within byte cap) fails
             Write-RepoText -RepoDir $repo -RelPath $rel -Content (New-ExactContent ($spec.MaxLines + 1) $spec.MaxBytes)
             $rPlusLine = Invoke-Hygiene -RepoDir $repo
-            Assert-True ($rPlusLine.ExitCode -ne 0) ("+1 line above ratchet for $($spec.Repo) must fail")
-            Assert-True ($rPlusLine.Combined -match 'size-ratchet') ("Expected size-ratchet for $($spec.Repo)+1L: " + $rPlusLine.Combined)
+            Assert-True ($rPlusLine.ExitCode -ne 0) ("+1 line above ratchet for $($spec.Tag) must fail")
+            Assert-True ($rPlusLine.Combined -match 'size-ratchet') ("Expected size-ratchet for $($spec.Tag)+1L: " + $rPlusLine.Combined)
 
             # +1 byte (within line cap) fails
             Write-RepoText -RepoDir $repo -RelPath $rel -Content (New-ExactContent $spec.MaxLines ($spec.MaxBytes + 1))
             $rPlusByte = Invoke-Hygiene -RepoDir $repo
-            Assert-True ($rPlusByte.ExitCode -ne 0) ("+1 byte above ratchet for $($spec.Repo) must fail")
-            Assert-True ($rPlusByte.Combined -match 'size-ratchet') ("Expected size-ratchet for $($spec.Repo)+1B: " + $rPlusByte.Combined)
+            Assert-True ($rPlusByte.ExitCode -ne 0) ("+1 byte above ratchet for $($spec.Tag) must fail")
+            Assert-True ($rPlusByte.Combined -match 'size-ratchet') ("Expected size-ratchet for $($spec.Tag)+1B: " + $rPlusByte.Combined)
         }
     }
 
@@ -502,15 +508,22 @@ try {
         Assert-Equal $iForced.ExitCode 0 ("Install -Force failed: " + $iForced.Combined)
         Assert-True ([System.IO.File]::Exists($hookPath + '.pre-cpdevkit.bak')) 'Backup of unmanaged hook should be created on -Force'
 
-        # Hard refusal of cb2079 and Pipe-master (even using temp dirs with those names)
-        $fake2079 = Assert-InSandbox (Join-Path $SandboxRoot 't11\cb2079')
-        $fakePipe = Assert-InSandbox (Join-Path $SandboxRoot 't11\Pipe-master')
-        [void][System.IO.Directory]::CreateDirectory($fake2079)
-        [void][System.IO.Directory]::CreateDirectory($fakePipe)
-        $ref1 = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $fake2079)
-        Assert-True ($ref1.ExitCode -ne 0) 'cb2079 must always be refused'
-        $ref2 = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $fakePipe)
-        Assert-True ($ref2.ExitCode -ne 0) 'Pipe-master must always be refused'
+        # Sandboxed cb2079 repo must succeed on install + idempotent re-install + -VerifyOnly
+        $sandbox2079 = New-TempGitRepo -SubPath 't11\cb2079'
+        $i2079 = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $sandbox2079)
+        Assert-Equal $i2079.ExitCode 0 ("Sandboxed cb2079 install must succeed: " + $i2079.Combined)
+        $v2079 = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $sandbox2079, '-VerifyOnly')
+        Assert-Equal $v2079.ExitCode 0 ("Sandboxed cb2079 -VerifyOnly must succeed: " + $v2079.Combined)
+
+        # Hard refusal of Pipe-master (both by leaf name and resolved git top-level name)
+        $fakePipe = New-TempGitRepo -SubPath 't11\Pipe-master'
+        $refPipe = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $fakePipe)
+        Assert-True ($refPipe.ExitCode -ne 0) 'Pipe-master must always be refused'
+        Assert-True ($refPipe.Combined -match 'Refused') ("Expected Refused message for Pipe-master, got: " + $refPipe.Combined)
+        $refPipeSub = Assert-InSandbox (Join-Path $fakePipe 'sub')
+        [void][System.IO.Directory]::CreateDirectory($refPipeSub)
+        $refPipe2 = Invoke-HookInstaller -ExtraArgs @('-RepoRoots', $refPipeSub)
+        Assert-True ($refPipe2.ExitCode -ne 0) 'Pipe-master subdir must also be refused via resolved git top-level'
     }
 
     # T12: Live git commit pre-commit hook block and pass inside %TEMP%
@@ -540,6 +553,58 @@ try {
         $logRes = Invoke-Proc -FileName 'git' -Arguments @('log', '-1', '--format=%an <%ae> %s') -WorkingDir $repo
         Assert-Equal $logRes.ExitCode 0 'git log failed'
         Assert-Equal ($logRes.StdOut.Trim()) 'Alan <6239170+flowac@users.noreply.github.com> clean commit' 'Recorded commit metadata'
+    }
+
+    # T13: -Json output regression across 0, 1, and >= 2 violations (PS 5.1 List[object] binder fix)
+    Run-AtomicTest 'T13_JsonOutputZeroOneAndMultiViolations' {
+        # 0 violations (full + staged)
+        $repo0 = New-TempGitRepo -SubPath 't13\zero'
+        Write-RepoText -RepoDir $repo0 -RelPath 'README.md' -Content "# Clean`n"
+        $r0 = Invoke-Hygiene -RepoDir $repo0 -Json
+        Assert-Equal $r0.ExitCode 0 ("-Json with 0 violations must exit 0; got: " + $r0.Combined)
+        $j0 = $r0.StdOut | ConvertFrom-Json
+        Assert-Equal ([bool]$j0.Passed) $true '0-violation Passed must be true'
+        Assert-Equal ([string]$j0.Mode) 'full' '0-violation Mode must be full'
+        Assert-Equal ([int]$j0.CheckedFiles) 1 '0-violation CheckedFiles must be 1'
+        Assert-Equal (@($j0.Violations).Count) 0 '0-violation Violations array must be empty'
+
+        $add0 = Invoke-Proc -FileName 'git' -Arguments @('add', 'README.md') -WorkingDir $repo0
+        Assert-Equal $add0.ExitCode 0 'git add README.md failed'
+        $r0s = Invoke-Hygiene -RepoDir $repo0 -Staged -Json
+        Assert-Equal $r0s.ExitCode 0 ("-Staged -Json with 0 violations must exit 0; got: " + $r0s.Combined)
+        $j0s = $r0s.StdOut | ConvertFrom-Json
+        Assert-Equal ([bool]$j0s.Passed) $true '0-violation staged Passed must be true'
+        Assert-Equal ([string]$j0s.Mode) 'staged' '0-violation staged Mode must be staged'
+        Assert-Equal (@($j0s.Violations).Count) 0 '0-violation staged Violations array must be empty'
+
+        # 1 violation
+        $repo1 = New-TempGitRepo -SubPath 't13\one'
+        Write-RepoText -RepoDir $repo1 -RelPath '.env' -Content "SECRET=1`n"
+        $r1 = Invoke-Hygiene -RepoDir $repo1 -Json
+        Assert-Equal $r1.ExitCode 1 ("-Json with 1 violation must exit 1; got: " + $r1.Combined)
+        $j1 = $r1.StdOut | ConvertFrom-Json
+        Assert-Equal ([bool]$j1.Passed) $false '1-violation Passed must be false'
+        $v1 = @($j1.Violations)
+        Assert-Equal $v1.Count 1 '1-violation count must be 1'
+        Assert-Equal ([string]$v1[0].Rule) 'forbidden-path' '1-violation Rule must be forbidden-path'
+        Assert-Equal ([string]$v1[0].Path) '.env' '1-violation Path must be .env'
+
+        # >= 2 violations
+        $repoN = New-TempGitRepo -SubPath 't13\multi'
+        Write-RepoText -RepoDir $repoN -RelPath '.env' -Content "SECRET=1`n"
+        Write-RepoText -RepoDir $repoN -RelPath 'notes.md' -Content ("Mail: " + 'leak.multi' + '@example.org' + "`n")
+        $badPsBytes = [byte[]]@(0x23, 0x20, 0xE2, 0x80, 0x94, 0x0A)
+        Write-RepoBytes -RepoDir $repoN -RelPath 'tools/bad.ps1' -Bytes $badPsBytes
+        $rN = Invoke-Hygiene -RepoDir $repoN -Json
+        Assert-Equal $rN.ExitCode 1 ("-Json with >=2 violations must exit 1; got: " + $rN.Combined)
+        $jN = $rN.StdOut | ConvertFrom-Json
+        Assert-Equal ([bool]$jN.Passed) $false 'multi-violation Passed must be false'
+        $vN = @($jN.Violations)
+        Assert-True ($vN.Count -ge 3) ("Expected >= 3 violations, got " + $vN.Count)
+        $rules = @($vN | ForEach-Object { [string]$_.Rule })
+        Assert-True ($rules -contains 'forbidden-path') 'multi-violation must include forbidden-path'
+        Assert-True ($rules -contains 'privacy') 'multi-violation must include privacy'
+        Assert-True ($rules -contains 'encoding') 'multi-violation must include encoding'
     }
 } finally {
     if ([System.IO.Directory]::Exists($SandboxRoot)) {

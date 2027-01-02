@@ -10,7 +10,7 @@
       3. Encoding & parse hygiene (PS 5.1 7-bit ASCII no-BOM + AST parse; strict UTF-8 no-BOM)
       4. Privacy leak scan on text files (Windows/macOS user paths, personal emails, Steam IDs)
       5. Doc (.md) and CET scenarios*.lua size cap (<= 500 lines and < 46,080 bytes) with
-         non-growing legacy ratchet ceilings for cb2076/cb2078 scenarios.lua.
+         non-growing legacy ratchet ceilings for cb2076/cb2078/cb2079 baseline files.
 
     Strictly 7-bit ASCII, zero BOM, Windows PowerShell 5.1 compatible.
 #>
@@ -32,10 +32,30 @@ $MaxPngBytes      = 2097152
 $DefaultMaxLines  = 500
 $DefaultMaxBytes  = 46080
 
-# Non-growing legacy ratchet table (ONLY the 2 legacy files from baseline)
+# Non-growing legacy ratchet table (exact baseline ceilings for cb2076/cb2078/cb2079)
 $LegacyRatchets = @{
-    'cb2076|tools/cet_dev_harness/scenarios.lua' = @{ MaxLines = 4745; MaxBytes = 236119 }
-    'cb2078|tools/cet_dev_harness/scenarios.lua' = @{ MaxLines = 2227; MaxBytes = 101328 }
+    'cb2076|tools/cet_dev_harness/scenarios.lua'                             = @{ MaxLines = 4745; MaxBytes = 236119 }
+    'cb2078|tools/cet_dev_harness/scenarios.lua'                             = @{ MaxLines = 2227; MaxBytes = 101328 }
+    'cb2079|docs/architecture.md'                                            = @{ MaxLines = 232;  MaxBytes = 49452 }
+    'cb2079|tools/cet_dev_harness/scenarios/aero_and_hero_probes.lua'        = @{ MaxLines = 740;  MaxBytes = 46069 }
+    'cb2079|tools/cet_dev_harness/scenarios/audio_probes.lua'                = @{ MaxLines = 1747; MaxBytes = 102342 }
+    'cb2079|tools/cet_dev_harness/scenarios/core_gameplay.lua'               = @{ MaxLines = 1209; MaxBytes = 69373 }
+    'cb2079|tools/cet_dev_harness/scenarios/e2e_and_allcars_aero.lua'        = @{ MaxLines = 1564; MaxBytes = 91363 }
+    'cb2079|tools/cet_dev_harness/scenarios/ecu_and_appearances.lua'         = @{ MaxLines = 997;  MaxBytes = 60805 }
+    'cb2079|tools/cet_dev_harness/scenarios/fitment_probes.lua'              = @{ MaxLines = 1696; MaxBytes = 98271 }
+    'cb2079|tools/cet_dev_harness/scenarios/iconic_callable_probes.lua'      = @{ MaxLines = 896;  MaxBytes = 51453 }
+    'cb2079|tools/cet_dev_harness/scenarios/iconic_panam_probes.lua'         = @{ MaxLines = 1636; MaxBytes = 93809 }
+    'cb2079|tools/cet_dev_harness/scenarios/nos_and_stance_probes.lua'       = @{ MaxLines = 1662; MaxBytes = 101660 }
+    'cb2079|tools/cet_dev_harness/scenarios/persistence_probes.lua'          = @{ MaxLines = 526;  MaxBytes = 29431 }
+    'cb2079|tools/cet_dev_harness/scenarios/pursuit_and_cyberware.lua'       = @{ MaxLines = 1242; MaxBytes = 76197 }
+    'cb2079|tools/cet_dev_harness/scenarios/rg_ecu_and_driving.lua'          = @{ MaxLines = 1362; MaxBytes = 84390 }
+    'cb2079|tools/cet_dev_harness/scenarios/rg_race_pursuit_cyberware.lua'   = @{ MaxLines = 880;  MaxBytes = 55189 }
+    'cb2079|tools/cet_dev_harness/scenarios/story_exempt_probes.lua'         = @{ MaxLines = 606;  MaxBytes = 36112 }
+    'cb2079|tools/cet_dev_harness/scenarios/street_and_sidewalls.lua'        = @{ MaxLines = 824;  MaxBytes = 48627 }
+    'cb2079|tools/cet_dev_harness/scenarios/universal_wheel_size_probes.lua' = @{ MaxLines = 1593; MaxBytes = 96856 }
+    'cb2079|tools/cet_dev_harness/scenarios/visual_showcase_and_decals.lua'  = @{ MaxLines = 1157; MaxBytes = 64891 }
+    'cb2079|tools/cet_dev_harness/scenarios/wheel_combo_probes.lua'          = @{ MaxLines = 1652; MaxBytes = 100613 }
+    'cb2079|tools/cet_dev_harness/scenarios/ws1_wheel_probes.lua'            = @{ MaxLines = 1174; MaxBytes = 66149 }
 }
 
 $PsExtensions = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -575,13 +595,14 @@ $passed = ($Failures.Count -eq 0)
 $modeLabel = if ($Staged) { 'staged' } else { 'full' }
 
 if ($Json) {
+    [object[]]$violationsArray = $Failures.ToArray()
     $report = [PSCustomObject]@{
         Passed       = $passed
         Mode         = $modeLabel
         RepoRoot     = $resolvedRoot
         RepoName     = $repoName
         CheckedFiles = $checkedFiles
-        Violations   = @($Failures)
+        Violations   = $violationsArray
     }
     $report | ConvertTo-Json -Depth 5
 } elseif (-not $Quiet -or -not $passed) {
