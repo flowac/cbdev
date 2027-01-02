@@ -1,8 +1,13 @@
 <#
 .SYNOPSIS
-    Fast, file-lock-free zero-LLM PNG RGB comparison and frame telemetry helper.
+    Optional, file-lock-free zero-LLM PNG RGB comparison and frame telemetry utility.
 
 .DESCRIPTION
+    Optional utility -- do not require in new plans or GITL harnesses (standard GITL QA
+    uses Capture-CpGameWindowPng's built-in IsPngFileNearBlack, New-CpContactSheetPng
+    contact sheets, and deterministic numeric/geometry checks, as live 3D TAA/lighting
+    noise flips ~93-99% of pixels on full-frame A/B comparisons).
+
     Decodes a reference PNG and candidate PNG strictly from memory (ReadAllBytes ->
     MemoryStream -> System.Drawing.Bitmap -> LockBits Format32bppArgb) with deterministic
     finally disposal so neither inputs nor -DiffOutPath remain locked on disk.
