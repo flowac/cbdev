@@ -12,3 +12,11 @@ __pycache__/
 *.bak
 .DS_Store
 Thumbs.db
+
+# Parallel agent/Kimi runtime scratch & stray saves (do NOT ignore canonical .kimi/)
+.claude/
+.gemini/
+.cursor/
+.kimi-code/
+*.sav
+b2_save_slot.txt
