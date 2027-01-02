@@ -398,7 +398,7 @@ try {
         Assert-True ($rBFail.Combined -match 'size-cap') ("Expected size-cap, got: " + $rBFail.Combined)
     }
 
-    # T09: Non-growing legacy ratchet ceilings (cb2076, cb2078, and cb2079 .md + scenarios/*.lua)
+    # T09: Non-growing legacy ratchet ceilings (cb2079 .md + scenarios/*.lua) and retired cb2076/cb2078 ratchets
     Run-AtomicTest 'T09_LegacyRatchetCeilings' {
         # Helper to build exact N lines and exact B bytes
         function New-ExactContent([int]$Lines, [int]$Bytes) {
@@ -408,9 +408,16 @@ try {
             return ($base + ('b' * $rem) + "`n")
         }
 
+        # Verify cb2076 and cb2078 scenarios.lua have no legacy ratchet (enforce 500L / <46080B default cap)
+        foreach ($retiredRepo in @('cb2076', 'cb2078')) {
+            $repoRet = New-TempGitRepo -SubPath ("t09\" + $retiredRepo + "_retired_box\" + $retiredRepo)
+            Write-RepoText -RepoDir $repoRet -RelPath 'tools/cet_dev_harness/scenarios.lua' -Content (("-- x`n") * 501)
+            $rRetOver = Invoke-Hygiene -RepoDir $repoRet
+            Assert-True ($rRetOver.ExitCode -ne 0) ("$retiredRepo scenarios.lua > 500 lines must fail default size-cap after ratchet removal")
+            Assert-True ($rRetOver.Combined -match 'size-cap') ("Expected size-cap for $retiredRepo scenarios.lua: " + $rRetOver.Combined)
+        }
+
         foreach ($spec in @(
-            @{ Tag = 'cb2076_lua';   Repo = 'cb2076'; RelPath = 'tools/cet_dev_harness/scenarios.lua';                  MaxLines = 4745; MaxBytes = 236119 },
-            @{ Tag = 'cb2078_lua';   Repo = 'cb2078'; RelPath = 'tools/cet_dev_harness/scenarios.lua';                  MaxLines = 2227; MaxBytes = 101328 },
             @{ Tag = 'cb2079_arch';  Repo = 'cb2079'; RelPath = 'docs/ARCHITECTURE.md';                                 MaxLines = 232;  MaxBytes = 49452 },
             @{ Tag = 'cb2079_audio'; Repo = 'cb2079'; RelPath = 'tools/cet_dev_harness/scenarios/audio_probes.lua';     MaxLines = 1747; MaxBytes = 102342 },
             @{ Tag = 'cb2079_pers';  Repo = 'cb2079'; RelPath = 'tools/cet_dev_harness/scenarios/persistence_probes.lua'; MaxLines = 526; MaxBytes = 29431 }

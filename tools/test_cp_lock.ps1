@@ -11,7 +11,8 @@
 
 [CmdletBinding()]
 param(
-    [int]$SuiteTimeoutSeconds = 300
+    [int]$SuiteTimeoutSeconds = 300,
+    [string]$Filter = ''
 )
 
 Set-StrictMode -Version Latest
@@ -78,7 +79,8 @@ function Get-FileSha256Upper {
 function Start-TrackedPs {
     param(
         [string[]]$ArgList,
-        [switch]$RedirectStdout
+        [switch]$RedirectStdout,
+        [hashtable]$Environment = $null
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
@@ -97,6 +99,11 @@ function Start-TrackedPs {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
     }
+    if ($null -ne $Environment) {
+        foreach ($ek in $Environment.Keys) {
+            $psi.EnvironmentVariables[[string]$ek] = [string]$Environment[$ek]
+        }
+    }
     $p = [System.Diagnostics.Process]::Start($psi)
     [void]$TrackedProcs.Add($p)
     return $p
@@ -106,10 +113,11 @@ function Invoke-PsSync {
     param(
         [string]$ScriptPath,
         [string[]]$ArgList,
-        [int]$TimeoutMs = 60000
+        [int]$TimeoutMs = 60000,
+        [hashtable]$Environment = $null
     )
     Assert-Budget
-    $p = Start-TrackedPs -ArgList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $ArgList) -RedirectStdout
+    $p = Start-TrackedPs -ArgList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $ArgList) -RedirectStdout -Environment $Environment
     $stdoutTask = $p.StandardOutput.ReadToEndAsync()
     $stderrTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($TimeoutMs)) {
@@ -124,8 +132,27 @@ function Invoke-PsSync {
 }
 
 function Invoke-CpLockSync {
-    param([string[]]$ArgList)
-    return Invoke-PsSync -ScriptPath $CpLockPs1 -ArgList $ArgList -TimeoutMs 60000
+    param(
+        [string[]]$ArgList,
+        [hashtable]$Environment = $null
+    )
+    return Invoke-PsSync -ScriptPath $CpLockPs1 -ArgList $ArgList -TimeoutMs 60000 -Environment $Environment
+}
+
+function Test-CaseMatchesFilter {
+    param(
+        [string]$Name,
+        [string]$FilterText
+    )
+    if ([string]::IsNullOrWhiteSpace($FilterText)) { return $true }
+    $trimmed = $FilterText.Trim()
+    if ($trimmed.IndexOf('*') -ge 0 -or $trimmed.IndexOf('?') -ge 0) {
+        return ($Name -like $trimmed)
+    }
+    if ($trimmed -match '^(?i)Test\s+\d+$') {
+        return ($Name -imatch ('^' + [regex]::Escape($trimmed) + '\b'))
+    }
+    return ($Name.IndexOf($trimmed, [StringComparison]::OrdinalIgnoreCase) -ge 0)
 }
 
 function Run-TestCase {
@@ -133,6 +160,9 @@ function Run-TestCase {
         [string]$Name,
         [scriptblock]$Body
     )
+    if (-not (Test-CaseMatchesFilter -Name $Name -FilterText $Filter)) {
+        return
+    }
     Assert-Budget
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -1344,7 +1374,7 @@ Start-Sleep -Seconds 60
             }
         }
 
-        # 16c. cb2078 shim auto-injects IncompatibleModNames=@('Edgerunners2079') and cb2079 shim supports -Uninstall
+        # 16c. cb2078 shim allows 3-mod co-install with Edgerunners2079 by default, forwards explicit -IncompatibleModNames, and cb2079 shim supports -Uninstall
         $depShim2078 = Join-Path $parentRoot 'cb2078\tools\deploy_to_gamedir.ps1'
         $depShim2079 = Join-Path $parentRoot 'cb2079\tools\deploy_to_gamedir.ps1'
         if ([System.IO.File]::Exists($depShim2078) -and [System.IO.File]::Exists($depShim2079)) {
@@ -1352,9 +1382,13 @@ Start-Sleep -Seconds 60
             [System.IO.Directory]::CreateDirectory($inc2079) | Out-Null
             [System.IO.File]::WriteAllText((Join-Path $inc2079 'Probe.reds'), '// 2079')
 
-            $r2078Warn = Invoke-PsSync -ScriptPath $depShim2078 -ArgList @('-SourceDir', $src16, '-GameDir', $gd16, '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot16, '-SavedGamesDir', $sd16, '-CooldownSeconds', '0')
-            Assert-Equal $r2078Warn.ExitCode 0 "cb2078 shim warn-only failed: $($r2078Warn.Stderr)"
-            Assert-True ($r2078Warn.Stderr -match 'INCOMPATIBLE_MOD_WARNING') 'cb2078 shim must auto-warn on Edgerunners2079'
+            $r2078Co = Invoke-PsSync -ScriptPath $depShim2078 -ArgList @('-SourceDir', $src16, '-GameDir', $gd16, '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot16, '-SavedGamesDir', $sd16, '-CooldownSeconds', '0')
+            Assert-Equal $r2078Co.ExitCode 0 "cb2078 shim co-install dry-run failed: $($r2078Co.Stderr)"
+            Assert-True ($r2078Co.Stderr -notmatch 'INCOMPATIBLE_MOD_WARNING') 'cb2078 shim must allow 3-mod co-install with Edgerunners2079 by default'
+
+            $r2078Warn = Invoke-PsSync -ScriptPath $depShim2078 -ArgList @('-SourceDir', $src16, '-GameDir', $gd16, '-DryRun', '-IncompatibleModNames', 'Edgerunners2079', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot16, '-SavedGamesDir', $sd16, '-CooldownSeconds', '0')
+            Assert-Equal $r2078Warn.ExitCode 0 "cb2078 shim explicit IncompatibleModNames failed: $($r2078Warn.Stderr)"
+            Assert-True ($r2078Warn.Stderr -match 'INCOMPATIBLE_MOD_WARNING') 'cb2078 shim must forward explicit -IncompatibleModNames'
 
             $r2079Un = Invoke-PsSync -ScriptPath $depShim2079 -ArgList @('-GameDir', $gd16, '-Uninstall', '-GameProcessName', $MockProcName, '-BrokerRoot', $bRoot16, '-SavedGamesDir', $sd16, '-CooldownSeconds', '0')
             Assert-Equal $r2079Un.ExitCode 0 "cb2079 shim -Uninstall failed: $($r2079Un.Stderr)"
@@ -2010,6 +2044,1286 @@ Remove-CpWarmSessionRecord -BrokerRoot '$bRoot21gEsc'
             if (-not $mp22c.HasExited) { $mp22c.Kill(); [void]$mp22c.WaitForExit(3000) }
         }
     }
+
+    # -----------------------------------------------------------------------
+    # Test 23: Concurrent File.Replace Storm & Fail-Closed Ownership Guards
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 23: Concurrent File.Replace Storm & Fail-Closed Ownership Guards' {
+        $commonModulePath = Join-Path $ToolsDir 'CpGitlCommon.psm1'
+        Import-Module $commonModulePath -DisableNameChecking -Force
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+        if (-not ([System.Management.Automation.PSTypeName]'TestFileLockHelper').Type) {
+            $lockHelperCs = @'
+using System;
+using System.IO;
+using System.Threading;
+public static class TestFileLockHelper {
+    public static void ReleaseStreamAfterMs(FileStream fs, int delayMs) {
+        Thread t = new Thread(delegate() {
+            try {
+                Thread.Sleep(delayMs);
+            } finally {
+                try { fs.Dispose(); } catch {}
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+}
+'@
+            Add-Type -TypeDefinition $lockHelperCs -Language CSharp
+        }
+
+        # -------------------------------------------------------------------
+        # 23a. Concurrent File.Replace storm on live managed game
+        # -------------------------------------------------------------------
+        $b23a  = Assert-InSandbox (Join-Path $SandboxRoot 't23a_broker')
+        $st23a = Assert-InSandbox (Join-Path $b23a 'state')
+        $wt23a = Assert-InSandbox (Join-Path $SandboxRoot 't23a_wt')
+        $gd23a = Assert-InSandbox (Join-Path $SandboxRoot 't23a_gd')
+        $sd23a = Assert-InSandbox (Join-Path $SandboxRoot 't23a_saves')
+        $sr23a = Assert-InSandbox (Join-Path $SandboxRoot 't23a_src')
+        foreach ($d in @($b23a, $st23a, $wt23a, $gd23a, $sd23a, (Join-Path $sr23a 'r6\scripts\TestMod'))) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $sr23a 'r6\scripts\TestMod\Main.reds'), '// t23a')
+        $mg23a  = Assert-InSandbox (Join-Path $st23a 'managed_game.json')
+        $lme23a = Assert-InSandbox (Join-Path $st23a 'last_managed_exit.json')
+        $ha23a  = Assert-InSandbox (Join-Path $st23a 'human_activity.json')
+
+        $ready23a  = Assert-InSandbox (Join-Path $SandboxRoot 't23a_ready.flag')
+        $stop23a   = Assert-InSandbox (Join-Path $SandboxRoot 't23a_stop.flag')
+        $count23a  = Assert-InSandbox (Join-Path $SandboxRoot 't23a_count.txt')
+        $worker23a = Assert-InSandbox (Join-Path $SandboxRoot 't23a_storm_worker.ps1')
+
+        $mp23a = Start-Process -FilePath $MockExePath -ArgumentList '30000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp23a)
+        Start-Sleep -Milliseconds 150
+        $wProc23a = $null
+        try {
+            $ticks23a = Get-CpProcessCreationTicks -TargetPid $mp23a.Id
+            Assert-True ($ticks23a -gt 0) '23a managed creation ticks must be > 0'
+            Write-CpManagedGameRecord -RecordPath $mg23a -GamePid $mp23a.Id -StartFileTimeTicks $ticks23a -ExePath $MockExePath -RunId 't23a_storm'
+            $now23a = [DateTime]::UtcNow.Ticks
+            Write-CpLastManagedExit -RecordPath $lme23a -GamePid 999991 -StartFileTimeTicks 12345 -RunId 't23a_prev' -ExitUtcTicks $now23a -SavesSettledUtcTicks $now23a
+
+            $worker23aCode = @'
+param(
+    [string]$ModulePath,
+    [string]$MgPath,
+    [string]$LmePath,
+    [int]$GamePid,
+    [int64]$GameTicks,
+    [string]$ReadyFlag,
+    [string]$StopFlag,
+    [string]$CountFile
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module $ModulePath -DisableNameChecking -Force
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$iters = 0
+while ((-not [System.IO.File]::Exists($StopFlag)) -and ($sw.Elapsed.TotalSeconds -lt 25)) {
+    Update-CpManagedGameHeartbeat -RecordPath $MgPath -GamePid $GamePid -StartFileTimeTicks $GameTicks
+    $t = [DateTime]::UtcNow.Ticks
+    Write-CpJsonAtomic -Path $LmePath -Object ([ordered]@{
+        schemaVersion           = 1
+        pid                     = 999991
+        start_time_utc_ticks    = 12345
+        run_id                  = 't23a_prev'
+        exit_utc_ticks          = $t
+        saves_settled_utc_ticks = $t
+    }) -Depth 4
+    $iters++
+    if ($iters -eq 1) {
+        [System.IO.File]::WriteAllText($ReadyFlag, 'ready')
+    }
+}
+[System.IO.File]::WriteAllText($CountFile, [string]$iters)
+'@
+            [System.IO.File]::WriteAllText($worker23a, $worker23aCode)
+            $wProc23a = Start-TrackedPs -ArgList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $worker23a,
+                '-ModulePath', $commonModulePath,
+                '-MgPath', $mg23a,
+                '-LmePath', $lme23a,
+                '-GamePid', ([string]$mp23a.Id),
+                '-GameTicks', ([string]$ticks23a),
+                '-ReadyFlag', $ready23a,
+                '-StopFlag', $stop23a,
+                '-CountFile', $count23a
+            ) -RedirectStdout
+            $wOut23a = $wProc23a.StandardOutput.ReadToEndAsync()
+            $wErr23a = $wProc23a.StandardError.ReadToEndAsync()
+
+            $waitReady23a = [System.Diagnostics.Stopwatch]::StartNew()
+            while ((-not [System.IO.File]::Exists($ready23a)) -and ($waitReady23a.ElapsedMilliseconds -lt 10000)) {
+                if ($wProc23a.HasExited) {
+                    throw ("23a storm worker exited early (code={0}): {1}" -f $wProc23a.ExitCode, $wErr23a.GetAwaiter().GetResult())
+                }
+                Start-Sleep -Milliseconds 25
+            }
+            Assert-True ([System.IO.File]::Exists($ready23a)) '23a storm worker failed to reach ready state'
+
+            # Concurrent Write-CpHumanActivityIfUnmanaged probes under storm
+            for ($i = 0; $i -lt 25; $i++) {
+                $wHa23a = Write-CpHumanActivityIfUnmanaged -StateDir $st23a -GameProcessName $MockProcName -CooldownSeconds 30
+                Assert-Equal $wHa23a $false "23a Write-CpHumanActivityIfUnmanaged iter $i must return false under File.Replace storm"
+                Assert-True (-not [System.IO.File]::Exists($ha23a)) "23a iter $i must not create human_activity.json"
+            }
+
+            # Concurrent cp_lock.ps1 status -Json under storm
+            for ($s = 0; $s -lt 2; $s++) {
+                $stRes23a = Invoke-CpLockSync -ArgList @('status', '-Json', '-BrokerRoot', $b23a, '-SavedGamesDir', $sd23a, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30')
+                Assert-Equal $stRes23a.ExitCode 0 "23a status iter $s failed: $($stRes23a.Stderr)"
+                $stObj23a = $stRes23a.Stdout | ConvertFrom-Json
+                Assert-Equal $stObj23a.unmanaged_game_running $false "23a status iter $s must report unmanaged_game_running=false"
+                Assert-Equal $stObj23a.human_cooldown_active $false "23a status iter $s must report human_cooldown_active=false"
+                Assert-True (-not [System.IO.File]::Exists($ha23a)) "23a status iter $s must not create human_activity.json"
+            }
+
+            # Concurrent cp_lock.ps1 run -LockProfile tts_gpu_gen under storm -> exit 0
+            $rTts23a = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'tts_gpu_gen', '-Worktree', $wt23a, '-BrokerRoot', $b23a, '-SavedGamesDir', $sd23a, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'T23A_TTS_OK')
+            Assert-Equal $rTts23a.ExitCode 0 "23a tts_gpu_gen under storm must exit 0 (stderr=$($rTts23a.Stderr))"
+            Assert-True ($rTts23a.Stdout -match 'T23A_TTS_OK') "23a tts_gpu_gen expected T23A_TTS_OK, got: $($rTts23a.Stdout)"
+            Assert-True (-not [System.IO.File]::Exists($ha23a)) '23a tts_gpu_gen under storm must not create human_activity.json'
+
+            # Concurrent deploy_to_gamedir.ps1 -DryRun under storm -> exit 21 (live game), 0 human_activity.json
+            $rDep23a = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $sr23a, '-GameDir', $gd23a, '-ModFolderName', 'TestMod', '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $b23a, '-SavedGamesDir', $sd23a, '-CooldownSeconds', '30')
+            Assert-Equal $rDep23a.ExitCode 21 "23a deploy -DryRun while managed game runs must exit 21 (stderr=$($rDep23a.Stderr))"
+            Assert-True (-not [System.IO.File]::Exists($ha23a)) '23a deploy -DryRun under storm must not create human_activity.json'
+
+            # Stop storm worker cleanly and verify storm ran + intact exe_path/run_id
+            [System.IO.File]::WriteAllText($stop23a, 'stop')
+            Assert-True ($wProc23a.WaitForExit(10000)) '23a storm worker did not exit after stop sentinel'
+            Assert-Equal $wProc23a.ExitCode 0 ("23a storm worker failed (err={0})" -f $wErr23a.GetAwaiter().GetResult())
+            $null = $wOut23a.GetAwaiter().GetResult()
+            $stormIters23a = [int](Get-Content -LiteralPath $count23a -Raw).Trim()
+            Assert-True ($stormIters23a -ge 15) "23a expected >= 15 File.Replace storm iterations, got $stormIters23a"
+            Assert-True (-not [System.IO.File]::Exists($ha23a)) '23a zero human_activity.json files expected after storm'
+
+            $mgAfter23a = Read-CpJsonShared -Path $mg23a
+            Assert-Equal $mgAfter23a.Status 'Ok' "23a managed_game.json read after storm failed: $($mgAfter23a.Error)"
+            Assert-Equal ([string]$mgAfter23a.Value.exe_path) $MockExePath '23a managed_game.json exe_path must stay intact'
+            Assert-Equal ([string]$mgAfter23a.Value.run_id) 't23a_storm' '23a managed_game.json run_id must stay intact'
+            Assert-True (-not $mp23a.HasExited) '23a managed process must remain alive'
+        } finally {
+            try { [System.IO.File]::WriteAllText($stop23a, 'stop') } catch {}
+            if ($null -ne $wProc23a -and -not $wProc23a.HasExited) {
+                if (-not $wProc23a.WaitForExit(3000)) {
+                    try { $wProc23a.Kill(); [void]$wProc23a.WaitForExit(2000) } catch {}
+                }
+            }
+            if (-not $mp23a.HasExited) { $mp23a.Kill(); [void]$mp23a.WaitForExit(3000) }
+        }
+
+        # -------------------------------------------------------------------
+        # 23b. Transient (~60ms) vs persistent FileShare.None lock on managed_game.json
+        # -------------------------------------------------------------------
+        $b23b  = Assert-InSandbox (Join-Path $SandboxRoot 't23b_broker')
+        $st23b = Assert-InSandbox (Join-Path $b23b 'state')
+        $wt23b = Assert-InSandbox (Join-Path $SandboxRoot 't23b_wt')
+        $gd23b = Assert-InSandbox (Join-Path $SandboxRoot 't23b_gd')
+        $sd23b = Assert-InSandbox (Join-Path $SandboxRoot 't23b_saves')
+        $sr23b = Assert-InSandbox (Join-Path $SandboxRoot 't23b_src')
+        foreach ($d in @($b23b, $st23b, $wt23b, $gd23b, $sd23b, (Join-Path $sr23b 'r6\scripts\TestMod'))) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $sr23b 'r6\scripts\TestMod\Main.reds'), '// t23b')
+        $mg23b  = Assert-InSandbox (Join-Path $st23b 'managed_game.json')
+        $ha23b  = Assert-InSandbox (Join-Path $st23b 'human_activity.json')
+
+        $ready23b  = Assert-InSandbox (Join-Path $SandboxRoot 't23b_pulse_ready.flag')
+        $stop23b   = Assert-InSandbox (Join-Path $SandboxRoot 't23b_pulse_stop.flag')
+        $pulser23b = Assert-InSandbox (Join-Path $SandboxRoot 't23b_pulser.ps1')
+
+        $mp23b = Start-Process -FilePath $MockExePath -ArgumentList '30000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp23b)
+        Start-Sleep -Milliseconds 150
+        $pProc23b = $null
+        $fsT1 = $null
+        $fsT2 = $null
+        $fsPersist = $null
+        try {
+            $ticks23b = Get-CpProcessCreationTicks -TargetPid $mp23b.Id
+            Assert-True ($ticks23b -gt 0) '23b managed creation ticks must be > 0'
+            Write-CpManagedGameRecord -RecordPath $mg23b -GamePid $mp23b.Id -StartFileTimeTicks $ticks23b -ExePath $MockExePath -RunId 't23b_lock'
+
+            # 23b-1a: Short FileShare.None hold (~60ms) released mid-retry resolves Ok in Read-CpJsonShared
+            $fsT1 = [System.IO.File]::Open($mg23b, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $swT1 = [System.Diagnostics.Stopwatch]::StartNew()
+            [TestFileLockHelper]::ReleaseStreamAfterMs($fsT1, 60)
+            $rT1 = Read-CpJsonShared -Path $mg23b
+            $swT1.Stop()
+            Assert-Equal $rT1.Status 'Ok' "23b-1a transient 60ms FileShare.None hold must resolve Ok (got $($rT1.Status): $($rT1.Error))"
+            Assert-Equal ([string]$rT1.Value.run_id) 't23b_lock' '23b-1a parsed run_id matches'
+            Assert-True ($swT1.ElapsedMilliseconds -ge 45 -and $swT1.ElapsedMilliseconds -lt 2000) "23b-1a unexpected retry duration: $($swT1.ElapsedMilliseconds)ms"
+
+            # 23b-1b: Short FileShare.None hold (~60ms) released mid-retry resolves managed ownership in Write-CpHumanActivityIfUnmanaged
+            $fsT2 = [System.IO.File]::Open($mg23b, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $swT2 = [System.Diagnostics.Stopwatch]::StartNew()
+            [TestFileLockHelper]::ReleaseStreamAfterMs($fsT2, 60)
+            $wHa23b1 = Write-CpHumanActivityIfUnmanaged -StateDir $st23b -GameProcessName $MockProcName -CooldownSeconds 30
+            $swT2.Stop()
+            Assert-Equal $wHa23b1 $false '23b-1b transient 60ms lock must still resolve managed ownership (Blocked=false)'
+            Assert-True ($swT2.ElapsedMilliseconds -ge 45 -and $swT2.ElapsedMilliseconds -lt 2000) "23b-1b unexpected retry duration: $($swT2.ElapsedMilliseconds)ms"
+            Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-1b transient lock must create 0 human_activity.json'
+
+            # 23b-1c: Out-of-process cp_lock.ps1 recovers under transient FileShare.None pulses (30ms hold / 75ms release)
+            $pulserCode = @'
+param(
+    [string]$TargetPath,
+    [string]$ReadyFlag,
+    [string]$StopFlag
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$first = $true
+while ((-not [System.IO.File]::Exists($StopFlag)) -and ($sw.Elapsed.TotalSeconds -lt 20)) {
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($TargetPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        if ($first) {
+            [System.IO.File]::WriteAllText($ReadyFlag, 'ready')
+            $first = $false
+        }
+        Start-Sleep -Milliseconds 30
+    } catch {
+        Start-Sleep -Milliseconds 10
+    } finally {
+        if ($null -ne $fs) {
+            try { $fs.Dispose() } catch {}
+        }
+    }
+    Start-Sleep -Milliseconds 75
+}
+'@
+            [System.IO.File]::WriteAllText($pulser23b, $pulserCode)
+            $pProc23b = Start-TrackedPs -ArgList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $pulser23b,
+                '-TargetPath', $mg23b,
+                '-ReadyFlag', $ready23b,
+                '-StopFlag', $stop23b
+            ) -RedirectStdout
+            $pErr23b = $pProc23b.StandardError.ReadToEndAsync()
+            $waitPulse = [System.Diagnostics.Stopwatch]::StartNew()
+            while ((-not [System.IO.File]::Exists($ready23b)) -and ($waitPulse.ElapsedMilliseconds -lt 10000)) {
+                if ($pProc23b.HasExited) {
+                    throw ("23b-1c pulser exited early (code={0}): {1}" -f $pProc23b.ExitCode, $pErr23b.GetAwaiter().GetResult())
+                }
+                Start-Sleep -Milliseconds 20
+            }
+            Assert-True ([System.IO.File]::Exists($ready23b)) '23b-1c pulser failed to reach ready state'
+
+            $rPulse23b = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'tts_gpu_gen', '-Worktree', $wt23b, '-BrokerRoot', $b23b, '-SavedGamesDir', $sd23b, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '10', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'T23B_PULSE_OK')
+            Assert-Equal $rPulse23b.ExitCode 0 "23b-1c cp_lock under transient FileShare.None pulses must exit 0 (stderr=$($rPulse23b.Stderr))"
+            Assert-True ($rPulse23b.Stdout -match 'T23B_PULSE_OK') "23b-1c expected T23B_PULSE_OK, got: $($rPulse23b.Stdout)"
+            Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-1c transient pulses must not create human_activity.json'
+
+            [System.IO.File]::WriteAllText($stop23b, 'stop')
+            Assert-True ($pProc23b.WaitForExit(5000)) '23b-1c pulser did not exit cleanly'
+
+            # 23b-2: Persistent FileShare.None hold exceeding retry budget -> fail-closed exit 21 without stamping human_activity.json or killing process
+            $fsPersist = [System.IO.File]::Open($mg23b, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            try {
+                $swP1 = [System.Diagnostics.Stopwatch]::StartNew()
+                $rReadP = Read-CpJsonShared -Path $mg23b
+                $swP1.Stop()
+                Assert-Equal $rReadP.Status 'IoError' "23b-2 persistent lock Read-CpJsonShared must return IoError (got $($rReadP.Status))"
+                Assert-True ($swP1.ElapsedMilliseconds -lt 2000) "23b-2 Read-CpJsonShared took too long: $($swP1.ElapsedMilliseconds)ms"
+
+                $swP2 = [System.Diagnostics.Stopwatch]::StartNew()
+                $wHa23b2 = Write-CpHumanActivityIfUnmanaged -StateDir $st23b -GameProcessName $MockProcName -CooldownSeconds 30
+                $swP2.Stop()
+                Assert-Equal $wHa23b2 $false '23b-2 persistent lock Write-CpHumanActivityIfUnmanaged must return false'
+                Assert-True ($swP2.ElapsedMilliseconds -lt 2000) "23b-2 Write-CpHumanActivityIfUnmanaged took too long: $($swP2.ElapsedMilliseconds)ms"
+                Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-2 Write-CpHumanActivityIfUnmanaged must not create human_activity.json'
+
+                $stRes23b = Invoke-CpLockSync -ArgList @('status', '-Json', '-BrokerRoot', $b23b, '-SavedGamesDir', $sd23b, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30')
+                Assert-Equal $stRes23b.ExitCode 0 "23b-2 status failed: $($stRes23b.Stderr)"
+                $stObj23b = $stRes23b.Stdout | ConvertFrom-Json
+                Assert-Equal $stObj23b.unmanaged_game_running $false '23b-2 status under persistent lock must report unmanaged_game_running=false'
+                Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-2 status must not create human_activity.json'
+
+                $swP3 = [System.Diagnostics.Stopwatch]::StartNew()
+                $rTtsP = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'tts_gpu_gen', '-Worktree', $wt23b, '-BrokerRoot', $b23b, '-SavedGamesDir', $sd23b, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+                $swP3.Stop()
+                Assert-Equal $rTtsP.ExitCode 21 "23b-2 cp_lock tts_gpu_gen under persistent lock must fail closed exit 21 (stderr=$($rTtsP.Stderr))"
+                Assert-True ($swP3.ElapsedMilliseconds -lt 10000) "23b-2 cp_lock tts_gpu_gen hung: $($swP3.ElapsedMilliseconds)ms"
+                Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-2 cp_lock tts_gpu_gen must not stamp human_activity.json'
+                Assert-True (-not $mp23b.HasExited) '23b-2 cp_lock tts_gpu_gen must not kill live process'
+
+                $swP4 = [System.Diagnostics.Stopwatch]::StartNew()
+                $rGitlP = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt23b, '-BrokerRoot', $b23b, '-GameDir', $gd23b, '-SavedGamesDir', $sd23b, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+                $swP4.Stop()
+                Assert-Equal $rGitlP.ExitCode 21 "23b-2 cp_lock gitl_live_test under persistent lock must fail closed exit 21 (stderr=$($rGitlP.Stderr))"
+                Assert-True ($swP4.ElapsedMilliseconds -lt 10000) "23b-2 cp_lock gitl_live_test hung: $($swP4.ElapsedMilliseconds)ms"
+                Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-2 cp_lock gitl_live_test must not stamp human_activity.json'
+                Assert-True (-not $mp23b.HasExited) '23b-2 cp_lock gitl_live_test must not kill live process'
+
+                $swP5 = [System.Diagnostics.Stopwatch]::StartNew()
+                $rDepP = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $sr23b, '-GameDir', $gd23b, '-ModFolderName', 'TestMod', '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $b23b, '-SavedGamesDir', $sd23b, '-CooldownSeconds', '30')
+                $swP5.Stop()
+                Assert-Equal $rDepP.ExitCode 21 "23b-2 deploy -DryRun under persistent lock must fail closed exit 21 (stderr=$($rDepP.Stderr))"
+                Assert-True ($swP5.ElapsedMilliseconds -lt 10000) "23b-2 deploy -DryRun hung: $($swP5.ElapsedMilliseconds)ms"
+                Assert-True (-not [System.IO.File]::Exists($ha23b)) '23b-2 deploy -DryRun must not stamp human_activity.json'
+                Assert-True (-not $mp23b.HasExited) '23b-2 deploy -DryRun must not kill live process'
+            } finally {
+                if ($null -ne $fsPersist) {
+                    try { $fsPersist.Dispose() } catch {}
+                    $fsPersist = $null
+                }
+            }
+        } finally {
+            try { [System.IO.File]::WriteAllText($stop23b, 'stop') } catch {}
+            if ($null -ne $fsT1) { try { $fsT1.Dispose() } catch {} }
+            if ($null -ne $fsT2) { try { $fsT2.Dispose() } catch {} }
+            if ($null -ne $fsPersist) { try { $fsPersist.Dispose() } catch {} }
+            if ($null -ne $pProc23b -and -not $pProc23b.HasExited) {
+                if (-not $pProc23b.WaitForExit(3000)) {
+                    try { $pProc23b.Kill(); [void]$pProc23b.WaitForExit(2000) } catch {}
+                }
+            }
+            if (-not $mp23b.HasExited) { $mp23b.Kill(); [void]$mp23b.WaitForExit(3000) }
+        }
+
+        # -------------------------------------------------------------------
+        # 23c. Fail-closed unmanaged (corrupt/missing managed_game.json) & HUMAN_SAVE_GUARD
+        # -------------------------------------------------------------------
+        $b23c   = Assert-InSandbox (Join-Path $SandboxRoot 't23c_broker')
+        $st23c  = Assert-InSandbox (Join-Path $b23c 'state')
+        $jDir23c = Assert-InSandbox (Join-Path $b23c 'saves')
+        $wt23c  = Assert-InSandbox (Join-Path $SandboxRoot 't23c_wt')
+        $gd23c  = Assert-InSandbox (Join-Path $SandboxRoot 't23c_gd')
+        $sd23c  = Assert-InSandbox (Join-Path $SandboxRoot 't23c_saves')
+        $sr23c  = Assert-InSandbox (Join-Path $SandboxRoot 't23c_src')
+        $auto0c = Assert-InSandbox (Join-Path $sd23c 'AutoSave-0')
+        $man901c = Assert-InSandbox (Join-Path $sd23c 'ManualSave-901')
+        foreach ($d in @($b23c, $st23c, $jDir23c, $wt23c, $gd23c, $sd23c, $auto0c, $man901c, (Join-Path $sr23c 'r6\scripts\TestMod'))) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $sr23c 'r6\scripts\TestMod\Main.reds'), '// t23c')
+
+        $mg23c  = Assert-InSandbox (Join-Path $st23c 'managed_game.json')
+        $lme23c = Assert-InSandbox (Join-Path $st23c 'last_managed_exit.json')
+        $ha23c  = Assert-InSandbox (Join-Path $st23c 'human_activity.json')
+
+        # Seed orphaned active_save_journal.json + backup.zip + human save
+        $bakZip23c = Assert-InSandbox (Join-Path $jDir23c 'backup.zip')
+        $za23c = [System.IO.Compression.ZipFile]::Open($bakZip23c, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $ent23c = $za23c.CreateEntry('AutoSave-0/sav.dat')
+            $swEnt23c = New-Object System.IO.StreamWriter($ent23c.Open())
+            $swEnt23c.Write('OLD_BACKUP_23C')
+            $swEnt23c.Dispose()
+        } finally { $za23c.Dispose() }
+
+        $tRunStart23c  = [DateTime]::UtcNow.AddMinutes(-20)
+        $tRunMaxEnd23c = [DateTime]::UtcNow.AddMinutes(-10)
+        $humanSave23c  = 'HUMAN_AUTOSAVE_23C'
+        [System.IO.File]::WriteAllText((Join-Path $auto0c 'sav.dat'), $humanSave23c)
+        [System.IO.File]::WriteAllText((Join-Path $man901c 'sav.dat'), 'STAGED_23C')
+        [System.IO.File]::SetLastWriteTimeUtc((Join-Path $auto0c 'sav.dat'), $tRunStart23c.AddMinutes(1))
+        [System.IO.Directory]::SetLastWriteTimeUtc($auto0c, $tRunStart23c.AddMinutes(1))
+
+        $jPath23c = Assert-InSandbox (Join-Path $jDir23c 'active_save_journal.json')
+        $jJson23c = ([ordered]@{
+            schemaVersion            = 1
+            runId                    = 'orphan_t23c'
+            savedGamesDir            = $sd23c
+            stagedSlotName           = 'ManualSave-901'
+            stagedSlotDir            = $man901c
+            preExistingVolatileSaves = @('AutoSave-0')
+            backupZipPath            = $bakZip23c
+            runStartUtcTicks         = $tRunStart23c.Ticks
+            runMaxEndUtcTicks        = $tRunMaxEnd23c.Ticks
+        } | ConvertTo-Json)
+        [System.IO.File]::WriteAllText($jPath23c, $jJson23c)
+
+        $ready23c1 = Assert-InSandbox (Join-Path $SandboxRoot 't23c1_ready.flag')
+        $stop23c1  = Assert-InSandbox (Join-Path $SandboxRoot 't23c1_stop.flag')
+        $count23c1 = Assert-InSandbox (Join-Path $SandboxRoot 't23c1_count.txt')
+        $ready23c2 = Assert-InSandbox (Join-Path $SandboxRoot 't23c2_ready.flag')
+        $stop23c2  = Assert-InSandbox (Join-Path $SandboxRoot 't23c2_stop.flag')
+        $count23c2 = Assert-InSandbox (Join-Path $SandboxRoot 't23c2_count.txt')
+        $worker23c = Assert-InSandbox (Join-Path $SandboxRoot 't23c_churn_worker.ps1')
+
+        $worker23cCode = @'
+param(
+    [string]$ModulePath,
+    [string]$StateDir,
+    [string]$LmePath,
+    [string]$ProcName,
+    [int]$ChurnHa,
+    [string]$ReadyFlag,
+    [string]$StopFlag,
+    [string]$CountFile
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module $ModulePath -DisableNameChecking -Force
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$iters = 0
+while ((-not [System.IO.File]::Exists($StopFlag)) -and ($sw.Elapsed.TotalSeconds -lt 25)) {
+    $t = [DateTime]::UtcNow.Ticks
+    Write-CpJsonAtomic -Path $LmePath -Object ([ordered]@{
+        schemaVersion           = 1
+        pid                     = 999992
+        start_time_utc_ticks    = 54321
+        run_id                  = 't23c_churn'
+        exit_utc_ticks          = $t
+        saves_settled_utc_ticks = $t
+    }) -Depth 4
+    if ($ChurnHa -ne 0) {
+        $null = Write-CpHumanActivityIfUnmanaged -StateDir $StateDir -GameProcessName $ProcName -CooldownSeconds 30
+    }
+    $iters++
+    if ($iters -eq 1) {
+        [System.IO.File]::WriteAllText($ReadyFlag, 'ready')
+    }
+}
+[System.IO.File]::WriteAllText($CountFile, [string]$iters)
+'@
+        [System.IO.File]::WriteAllText($worker23c, $worker23cCode)
+
+        $mp23c = Start-Process -FilePath $MockExePath -ArgumentList '30000' -PassThru -WindowStyle Hidden
+        [void]$TrackedProcs.Add($mp23c)
+        Start-Sleep -Milliseconds 150
+        $wProc23c1 = $null
+        $wProc23c2 = $null
+        try {
+            # 23c-1: Corrupt managed_game.json + live unmanaged process during last_managed_exit.json churn -> exit 21 + fresh human_activity.json
+            [System.IO.File]::WriteAllText($mg23c, '{corrupt_managed_json')
+            if ([System.IO.File]::Exists($ha23c)) { [System.IO.File]::Delete($ha23c) }
+
+            $wProc23c1 = Start-TrackedPs -ArgList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $worker23c,
+                '-ModulePath', $commonModulePath,
+                '-StateDir', $st23c,
+                '-LmePath', $lme23c,
+                '-ProcName', $MockProcName,
+                '-ChurnHa', '0',
+                '-ReadyFlag', $ready23c1,
+                '-StopFlag', $stop23c1,
+                '-CountFile', $count23c1
+            ) -RedirectStdout
+            $wErr23c1 = $wProc23c1.StandardError.ReadToEndAsync()
+            $wait23c1 = [System.Diagnostics.Stopwatch]::StartNew()
+            while ((-not [System.IO.File]::Exists($ready23c1)) -and ($wait23c1.ElapsedMilliseconds -lt 10000)) {
+                if ($wProc23c1.HasExited) {
+                    throw ("23c-1 churn worker exited early (code={0}): {1}" -f $wProc23c1.ExitCode, $wErr23c1.GetAwaiter().GetResult())
+                }
+                Start-Sleep -Milliseconds 25
+            }
+            Assert-True ([System.IO.File]::Exists($ready23c1)) '23c-1 churn worker failed to reach ready state'
+
+            $r23c1Lock = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'tts_gpu_gen', '-Worktree', $wt23c, '-BrokerRoot', $b23c, '-SavedGamesDir', $sd23c, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+            Assert-Equal $r23c1Lock.ExitCode 21 "23c-1 corrupt managed_game.json must fail closed exit 21 (stderr=$($r23c1Lock.Stderr))"
+
+            $r23c1Dep = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $sr23c, '-GameDir', $gd23c, '-ModFolderName', 'TestMod', '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $b23c, '-SavedGamesDir', $sd23c, '-CooldownSeconds', '30')
+            Assert-Equal $r23c1Dep.ExitCode 21 "23c-1 deploy with corrupt managed_game.json must fail closed exit 21 (stderr=$($r23c1Dep.Stderr))"
+
+            [System.IO.File]::WriteAllText($stop23c1, 'stop')
+            Assert-True ($wProc23c1.WaitForExit(10000)) '23c-1 churn worker did not exit cleanly'
+            Assert-Equal $wProc23c1.ExitCode 0 ("23c-1 churn worker failed: {0}" -f $wErr23c1.GetAwaiter().GetResult())
+
+            Assert-True ([System.IO.File]::Exists($ha23c)) '23c-1 corrupt managed_game.json must stamp human_activity.json'
+            $haRes23c1 = Read-CpJsonShared -Path $ha23c
+            Assert-Equal $haRes23c1.Status 'Ok' "23c-1 human_activity.json read failed: $($haRes23c1.Error)"
+            Assert-Equal ([int]$haRes23c1.Value.last_seen_unmanaged_pid) $mp23c.Id '23c-1 stamped PID must match unmanaged process'
+            Assert-True ([int64]$haRes23c1.Value.last_seen_unmanaged_start_ticks -gt 0) '23c-1 stamped start_ticks must be > 0'
+            Assert-True ([int64]$haRes23c1.Value.cooldown_until_utc_ticks -gt [DateTime]::UtcNow.Ticks) '23c-1 cooldown_until_utc_ticks must be in the future'
+
+            # 23c-2: Missing managed_game.json during concurrent last_managed_exit.json + human_activity.json churn preserves monotonic cooldown_until_utc_ticks
+            [System.IO.File]::Delete($mg23c)
+            $floorCooldownTicks = [DateTime]::UtcNow.AddSeconds(120).Ticks
+            $haSeed23c2 = [ordered]@{
+                schemaVersion                   = 1
+                last_seen_unmanaged_pid         = [int]$haRes23c1.Value.last_seen_unmanaged_pid
+                last_seen_unmanaged_start_ticks = [int64]$haRes23c1.Value.last_seen_unmanaged_start_ticks
+                last_seen_unmanaged_utc_ticks   = [int64]$haRes23c1.Value.last_seen_unmanaged_utc_ticks
+                last_seen_unmanaged_utc         = [string]$haRes23c1.Value.last_seen_unmanaged_utc
+                cooldown_until_utc_ticks        = $floorCooldownTicks
+                last_source                     = 'process'
+            }
+            Write-CpJsonAtomic -Path $ha23c -Object $haSeed23c2 -Depth 4
+
+            $wProc23c2 = Start-TrackedPs -ArgList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $worker23c,
+                '-ModulePath', $commonModulePath,
+                '-StateDir', $st23c,
+                '-LmePath', $lme23c,
+                '-ProcName', $MockProcName,
+                '-ChurnHa', '1',
+                '-ReadyFlag', $ready23c2,
+                '-StopFlag', $stop23c2,
+                '-CountFile', $count23c2
+            ) -RedirectStdout
+            $wErr23c2 = $wProc23c2.StandardError.ReadToEndAsync()
+            $wait23c2 = [System.Diagnostics.Stopwatch]::StartNew()
+            while ((-not [System.IO.File]::Exists($ready23c2)) -and ($wait23c2.ElapsedMilliseconds -lt 10000)) {
+                if ($wProc23c2.HasExited) {
+                    throw ("23c-2 churn worker exited early (code={0}): {1}" -f $wProc23c2.ExitCode, $wErr23c2.GetAwaiter().GetResult())
+                }
+                Start-Sleep -Milliseconds 25
+            }
+            Assert-True ([System.IO.File]::Exists($ready23c2)) '23c-2 churn worker failed to reach ready state'
+
+            $r23c2Lock = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'tts_gpu_gen', '-Worktree', $wt23c, '-BrokerRoot', $b23c, '-SavedGamesDir', $sd23c, '-GameProcessName', $MockProcName, '-CooldownSeconds', '30', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+            Assert-Equal $r23c2Lock.ExitCode 21 "23c-2 missing managed_game.json must fail closed exit 21 (stderr=$($r23c2Lock.Stderr))"
+
+            $r23c2Dep = Invoke-PsSync -ScriptPath $DeployPs1 -ArgList @('-SourceDir', $sr23c, '-GameDir', $gd23c, '-ModFolderName', 'TestMod', '-DryRun', '-GameProcessName', $MockProcName, '-BrokerRoot', $b23c, '-SavedGamesDir', $sd23c, '-CooldownSeconds', '30')
+            Assert-Equal $r23c2Dep.ExitCode 21 "23c-2 deploy with missing managed_game.json must fail closed exit 21 (stderr=$($r23c2Dep.Stderr))"
+
+            [System.IO.File]::WriteAllText($stop23c2, 'stop')
+            Assert-True ($wProc23c2.WaitForExit(10000)) '23c-2 churn worker did not exit cleanly'
+            Assert-Equal $wProc23c2.ExitCode 0 ("23c-2 churn worker failed: {0}" -f $wErr23c2.GetAwaiter().GetResult())
+            $churnIters23c2 = [int](Get-Content -LiteralPath $count23c2 -Raw).Trim()
+            Assert-True ($churnIters23c2 -ge 10) "23c-2 expected >= 10 concurrent churn iterations, got $churnIters23c2"
+
+            $haRes23c2 = Read-CpJsonShared -Path $ha23c
+            Assert-Equal $haRes23c2.Status 'Ok' "23c-2 human_activity.json read failed: $($haRes23c2.Error)"
+            Assert-Equal ([int]$haRes23c2.Value.last_seen_unmanaged_pid) $mp23c.Id '23c-2 stamped PID must match unmanaged process'
+            Assert-True ([int64]$haRes23c2.Value.last_seen_unmanaged_start_ticks -gt 0) '23c-2 stamped start_ticks must be > 0'
+            Assert-True ([int64]$haRes23c2.Value.cooldown_until_utc_ticks -ge $floorCooldownTicks) "23c-2 cooldown_until_utc_ticks must remain monotonic (>= $floorCooldownTicks, got $($haRes23c2.Value.cooldown_until_utc_ticks))"
+            Assert-True ([int64]$haRes23c2.Value.last_seen_unmanaged_utc_ticks -ge $tRunStart23c.Ticks) '23c-2 last_seen_unmanaged_utc_ticks must be >= journal runStartUtcTicks'
+
+            # 23c-3: After unmanaged process exits and cooldown elapses, orphaned active_save_journal.json replay fails closed with HUMAN_SAVE_GUARD (exit 23)
+            $mp23c.Kill()
+            [void]$mp23c.WaitForExit(3000)
+
+            $expiredCooldownTicks = [DateTime]::UtcNow.AddSeconds(-60).Ticks
+            $haReplay23c3 = [ordered]@{
+                schemaVersion                   = 1
+                last_seen_unmanaged_pid         = [int]$haRes23c2.Value.last_seen_unmanaged_pid
+                last_seen_unmanaged_start_ticks = [int64]$haRes23c2.Value.last_seen_unmanaged_start_ticks
+                last_seen_unmanaged_utc_ticks   = [int64]$haRes23c2.Value.last_seen_unmanaged_utc_ticks
+                last_seen_unmanaged_utc         = [string]$haRes23c2.Value.last_seen_unmanaged_utc
+                cooldown_until_utc_ticks        = $expiredCooldownTicks
+                last_source                     = 'process'
+            }
+            Write-CpJsonAtomic -Path $ha23c -Object $haReplay23c3 -Depth 4
+
+            $r23c3 = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt23c, '-BrokerRoot', $b23c, '-GameDir', $gd23c, '-SavedGamesDir', $sd23c, '-GameProcessName', $MockProcName, '-CooldownSeconds', '2', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+            Assert-Equal $r23c3.ExitCode 23 "23c-3 orphaned journal with intervening human_activity.json must fail closed exit 23 (stderr=$($r23c3.Stderr))"
+            Assert-True ($r23c3.Stderr -match 'HUMAN_SAVE_GUARD') "23c-3 expected HUMAN_SAVE_GUARD diagnostic, got: $($r23c3.Stderr)"
+            Assert-Equal (Get-Content -LiteralPath (Join-Path $auto0c 'sav.dat') -Raw) $humanSave23c '23c-3 AutoSave-0 must be preserved'
+            Assert-True ([System.IO.File]::Exists($jPath23c)) '23c-3 active_save_journal.json must be preserved'
+            Assert-True ([System.IO.File]::Exists($bakZip23c)) '23c-3 backupZip must be preserved'
+
+            # 23c-4: Corrupt human_activity.json on orphaned journal replay also fails closed with HUMAN_SAVE_GUARD (exit 23)
+            [System.IO.File]::WriteAllText($ha23c, '{corrupt_human_activity')
+            $r23c4 = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt23c, '-BrokerRoot', $b23c, '-GameDir', $gd23c, '-SavedGamesDir', $sd23c, '-GameProcessName', $MockProcName, '-CooldownSeconds', '2', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NO')
+            Assert-Equal $r23c4.ExitCode 23 "23c-4 corrupt human_activity.json on journal replay must fail closed exit 23 (stderr=$($r23c4.Stderr))"
+            Assert-True ($r23c4.Stderr -match 'HUMAN_SAVE_GUARD') "23c-4 expected HUMAN_SAVE_GUARD diagnostic, got: $($r23c4.Stderr)"
+            Assert-Equal (Get-Content -LiteralPath (Join-Path $auto0c 'sav.dat') -Raw) $humanSave23c '23c-4 AutoSave-0 must be preserved'
+            Assert-True ([System.IO.File]::Exists($jPath23c)) '23c-4 active_save_journal.json must be preserved'
+        } finally {
+            try { [System.IO.File]::WriteAllText($stop23c1, 'stop') } catch {}
+            try { [System.IO.File]::WriteAllText($stop23c2, 'stop') } catch {}
+            if ($null -ne $wProc23c1 -and -not $wProc23c1.HasExited) {
+                if (-not $wProc23c1.WaitForExit(3000)) {
+                    try { $wProc23c1.Kill(); [void]$wProc23c1.WaitForExit(2000) } catch {}
+                }
+            }
+            if ($null -ne $wProc23c2 -and -not $wProc23c2.HasExited) {
+                if (-not $wProc23c2.WaitForExit(3000)) {
+                    try { $wProc23c2.Kill(); [void]$wProc23c2.WaitForExit(2000) } catch {}
+                }
+            }
+            if (-not $mp23c.HasExited) { $mp23c.Kill(); [void]$mp23c.WaitForExit(3000) }
+        }
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 24: Pre-Launch UIPI Elevated-Foreground Gate & Transient Retry
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 24: UIPI Pre-Launch Gate & Foreground Retry' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        # 24a. Pure UIPI classification matrix via Test-CpForegroundUipiBlocked + ClassifyForegroundUipi
+        $snapNormal = [ordered]@{
+            Hwnd               = 0x11111
+            WindowTitle        = 'File Explorer'
+            ClassName          = 'CabinetWClass'
+            Pid                = 4242
+            ProcessName        = 'explorer'
+            SelfPid            = 1000
+            IsElevated         = $false
+            IntegrityRid       = 0x2000
+            CallerIsElevated   = $false
+            CallerIntegrityRid = 0x2000
+            Win32Error         = 0
+        }
+        $snapElevatedVm = [ordered]@{
+            Hwnd               = 0x22222
+            WindowTitle        = 'Hyper-V Virtual Machine Connection'
+            ClassName          = 'WindowsForms10.Window.8.app'
+            Pid                = 9876
+            ProcessName        = 'vmconnect'
+            SelfPid            = 1000
+            IsElevated         = $true
+            IntegrityRid       = 0x3000
+            CallerIsElevated   = $false
+            CallerIntegrityRid = 0x2000
+            Win32Error         = 0
+        }
+        $snapAccessDenied = [ordered]@{
+            Hwnd               = 0x33333
+            WindowTitle        = 'Administrator: Terminal'
+            ClassName          = 'CASCADIA_HOSTING_WINDOW_CLASS'
+            Pid                = 9877
+            ProcessName        = 'WindowsTerminal'
+            SelfPid            = 1000
+            IsElevated         = $false
+            IntegrityRid       = -1
+            CallerIsElevated   = $false
+            CallerIntegrityRid = 0x2000
+            Win32Error         = 5
+        }
+        $snapGone = [ordered]@{
+            Hwnd               = 0x44444
+            WindowTitle        = 'ClosingWindow'
+            ClassName          = 'TempClass'
+            Pid                = 9878
+            ProcessName        = ''
+            SelfPid            = 1000
+            IsElevated         = $false
+            IntegrityRid       = -1
+            CallerIsElevated   = $false
+            CallerIntegrityRid = 0x2000
+            Win32Error         = 87
+        }
+        $snapBothElevated = [ordered]@{
+            Hwnd               = 0x55555
+            WindowTitle        = 'Elevated Window'
+            ClassName          = 'ElevClass'
+            Pid                = 9879
+            ProcessName        = 'vmconnect'
+            SelfPid            = 1000
+            IsElevated         = $true
+            IntegrityRid       = 0x3000
+            CallerIsElevated   = $true
+            CallerIntegrityRid = 0x3000
+            Win32Error         = 0
+        }
+        $snapSystemAboveHigh = [ordered]@{
+            Hwnd               = 0x66666
+            WindowTitle        = 'System Dialog'
+            ClassName          = 'SysClass'
+            Pid                = 9880
+            ProcessName        = 'consent'
+            SelfPid            = 1000
+            IsElevated         = $true
+            IntegrityRid       = 0x4000
+            CallerIsElevated   = $true
+            CallerIntegrityRid = 0x3000
+            Win32Error         = 0
+        }
+
+        $uNormal = Test-CpForegroundUipiBlocked -ProbeScript { $snapNormal }
+        Assert-Equal $uNormal.IsBlocked $false '24a normal non-elevated foreground must not be blocked'
+        Assert-Equal $uNormal.ProcessName 'explorer' '24a normal ProcessName preserved'
+
+        $uElev = Test-CpForegroundUipiBlocked -ProbeScript { $snapElevatedVm }
+        Assert-Equal $uElev.IsBlocked $true '24a elevated vmconnect foreground must be blocked'
+        Assert-Equal $uElev.Pid 9876 '24a elevated Pid preserved'
+        Assert-Equal $uElev.ProcessName 'vmconnect' '24a elevated ProcessName preserved'
+        Assert-Equal $uElev.WindowTitle 'Hyper-V Virtual Machine Connection' '24a elevated WindowTitle preserved'
+        Assert-Equal $uElev.ClassName 'WindowsForms10.Window.8.app' '24a elevated ClassName preserved'
+        Assert-Equal $uElev.IntegrityRid 0x3000 '24a elevated IntegrityRid preserved'
+        Assert-True ($uElev.Error -match 'UIPI_FOREGROUND_BLOCKED') "24a expected UIPI_FOREGROUND_BLOCKED in Error, got: $($uElev.Error)"
+
+        $uDenied = Test-CpForegroundUipiBlocked -ProbeScript { $snapAccessDenied }
+        Assert-Equal $uDenied.IsBlocked $true '24a ERROR_ACCESS_DENIED while non-elevated must fail closed as blocked'
+        Assert-Equal $uDenied.IsElevated $true '24a ERROR_ACCESS_DENIED sets IsElevated=true'
+        Assert-Equal $uDenied.Win32Error 5 '24a Win32Error=5 preserved'
+
+        $uGone = Test-CpForegroundUipiBlocked -ProbeScript { $snapGone }
+        Assert-Equal $uGone.IsBlocked $false '24a ERROR_INVALID_PARAMETER (87) must not be classified as UIPI-blocked'
+
+        $uBothElev = Test-CpForegroundUipiBlocked -ProbeScript { $snapBothElevated }
+        Assert-Equal $uBothElev.IsBlocked $false '24a same-IL elevated caller vs elevated foreground must not be blocked'
+
+        $uSys = Test-CpForegroundUipiBlocked -ProbeScript { $snapSystemAboveHigh }
+        Assert-Equal $uSys.IsBlocked $true '24a System IL (0x4000) above High IL (0x3000) caller must be blocked'
+
+        $uZero = Test-CpForegroundUipiBlocked -ProbeScript { [ordered]@{ Hwnd = [IntPtr]::Zero; Pid = 9876; IsElevated = $true; IntegrityRid = 0x3000; CallerIntegrityRid = 0x2000 } }
+        Assert-Equal $uZero.IsBlocked $false '24a IntPtr.Zero foreground must not be blocked'
+
+        $uSelf = Test-CpForegroundUipiBlocked -ProbeScript { [ordered]@{ Hwnd = 0x22222; Pid = 1000; SelfPid = 1000; IsElevated = $true; IntegrityRid = 0x3000; CallerIntegrityRid = 0x2000 } }
+        Assert-Equal $uSelf.IsBlocked $false '24a same-PID foreground must not be blocked'
+
+        $uIgnored = Test-CpForegroundUipiBlocked -IgnorePid 9876 -ProbeScript { $snapElevatedVm }
+        Assert-Equal $uIgnored.IsBlocked $false '24a ignored-PID foreground must not be blocked'
+
+        # Confirm re-probe behavior with injectable zero-sleep callback
+        $confirmCalls = [ref]0
+        $recordedSleeps = New-Object System.Collections.ArrayList
+        $uTransient = Test-CpForegroundUipiBlocked -ConfirmRetryMs 100 -ProbeScript {
+            $confirmCalls.Value++
+            if ($confirmCalls.Value -eq 1) { return $snapElevatedVm }
+            return $snapNormal
+        } -SleepScript { param($ms) [void]$recordedSleeps.Add($ms) }
+        Assert-Equal $uTransient.IsBlocked $false '24a transient elevated flash clearing on confirm re-probe must not block'
+        Assert-Equal $confirmCalls.Value 2 '24a transient confirm must probe exactly twice'
+        Assert-Equal $recordedSleeps.Count 1 '24a transient confirm must sleep once'
+        Assert-Equal ([int]$recordedSleeps[0]) 100 '24a transient confirm sleep must be 100ms'
+
+        $persistCalls = [ref]0
+        $persistSleeps = New-Object System.Collections.ArrayList
+        $uPersist = Test-CpForegroundUipiBlocked -ConfirmRetryMs 100 -ProbeScript {
+            $persistCalls.Value++
+            return $snapElevatedVm
+        } -SleepScript { param($ms) [void]$persistSleeps.Add($ms) }
+        Assert-Equal $uPersist.IsBlocked $true '24a persistent elevated blocker must remain blocked after confirm'
+        Assert-Equal $persistCalls.Value 2 '24a persistent confirm must probe exactly twice'
+        Assert-Equal $persistSleeps.Count 1 '24a persistent confirm must sleep once'
+
+        $fastCalls = [ref]0
+        $fastSleeps = New-Object System.Collections.ArrayList
+        $uFastClear = Test-CpForegroundUipiBlocked -ConfirmRetryMs 100 -ProbeScript {
+            $fastCalls.Value++
+            return $snapNormal
+        } -SleepScript { param($ms) [void]$fastSleeps.Add($ms) }
+        Assert-Equal $uFastClear.IsBlocked $false '24a non-elevated foreground returns false immediately'
+        Assert-Equal $fastCalls.Value 1 '24a non-elevated foreground must not re-probe'
+        Assert-Equal $fastSleeps.Count 0 '24a non-elevated foreground must perform 0 sleeps'
+
+        # 24b. Read-only native Get-CpForegroundWindowInfo structured schema smoke check
+        $swLiveUipi = [System.Diagnostics.Stopwatch]::StartNew()
+        $liveInfo = Get-CpForegroundWindowInfo
+        $swLiveUipi.Stop()
+        Assert-True ($null -ne $liveInfo) '24b Get-CpForegroundWindowInfo must return non-null object'
+        foreach ($propName in @('IsBlocked','Hwnd','WindowTitle','ClassName','Pid','ProcessName','IsElevated','IntegrityRid','CallerIsElevated','CallerIntegrityRid','Win32Error','Error')) {
+            Assert-True ($null -ne $liveInfo.PSObject.Properties[$propName]) "24b missing property $propName"
+        }
+        Assert-True ($swLiveUipi.ElapsedMilliseconds -lt 500) "24b Get-CpForegroundWindowInfo took $($swLiveUipi.ElapsedMilliseconds)ms (expected < 500ms)"
+
+        # 24c. Direct native fast-return contracts (cb2079 ST8.1c..ST8.3 parity) + injectable retry state machine
+        $swFast = [System.Diagnostics.Stopwatch]::StartNew()
+        Assert-Equal ([CpGitlNativeV1]::ForceForegroundWindow([IntPtr]::Zero)) $false '24c ForceForegroundWindow(Zero) == false'
+        Assert-Equal ([CpGitlNativeV1]::ForceForegroundWindow((New-Object System.IntPtr 0x12345))) $false '24c ForceForegroundWindow(0x12345) == false'
+        Assert-Equal ([CpGitlNativeV1]::SendSpacePulse([IntPtr]::Zero, $false)) $false '24c SendSpacePulse(Zero, false) == false'
+        Assert-Equal ([CpGitlNativeV1]::SendSpacePulse((New-Object System.IntPtr 0x12345), $false)) $false '24c SendSpacePulse(0x12345, false) == false'
+        Assert-Equal ([CpGitlNativeV1]::SendSpacePulse((New-Object System.IntPtr 0x12345), $true)) $false '24c SendSpacePulse(0x12345, true) == false'
+        Assert-Equal (Invoke-CpForceForegroundWindow -Hwnd ([IntPtr]::Zero)) $false '24c Invoke-CpForceForegroundWindow(Zero) == false'
+        $swFast.Stop()
+        Assert-True ($swFast.ElapsedMilliseconds -lt 150) "24c native fast-return calls took $($swFast.ElapsedMilliseconds)ms (expected < 150ms)"
+
+        $fakeHwnd = New-Object System.IntPtr 0x22222
+        $noSleep = { param($ms) }
+
+        # Fast-return on Zero HWND
+        $rZero = Invoke-CpForceForegroundWindow -Hwnd ([IntPtr]::Zero) -Detailed -IsValidWindowScript { param($w) $true } -SleepScript $noSleep
+        Assert-Equal $rZero.Succeeded $false '24c zero_hwnd Succeeded=false'
+        Assert-Equal $rZero.Attempts 0 '24c zero_hwnd Attempts=0'
+        Assert-Equal $rZero.RetrySleeps 0 '24c zero_hwnd RetrySleeps=0'
+        Assert-Equal $rZero.Reason 'zero_hwnd' '24c zero_hwnd Reason'
+
+        # Fast-return on invalid HWND
+        $rInv = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -Detailed -IsValidWindowScript { param($w) $false } -IsForegroundScript { param($w) $false } -IsResponsiveScript { param($w) $true } -UipiProbeScript { param($w) $snapNormal } -TryActivateScript { param($w) $true } -SleepScript $noSleep
+        Assert-Equal $rInv.Succeeded $false '24c invalid_hwnd Succeeded=false'
+        Assert-Equal $rInv.Attempts 0 '24c invalid_hwnd Attempts=0'
+        Assert-Equal $rInv.RetrySleeps 0 '24c invalid_hwnd RetrySleeps=0'
+        Assert-Equal $rInv.Reason 'invalid_hwnd' '24c invalid_hwnd Reason'
+
+        # Fast-return on already foreground
+        $rAlready = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -Detailed -IsValidWindowScript { param($w) $true } -IsForegroundScript { param($w) $true } -IsResponsiveScript { param($w) $true } -UipiProbeScript { param($w) $snapNormal } -TryActivateScript { param($w) $false } -SleepScript $noSleep
+        Assert-Equal $rAlready.Succeeded $true '24c already_foreground Succeeded=true'
+        Assert-Equal $rAlready.Attempts 0 '24c already_foreground Attempts=0'
+        Assert-Equal $rAlready.RetrySleeps 0 '24c already_foreground RetrySleeps=0'
+        Assert-Equal $rAlready.Reason 'already_foreground' '24c already_foreground Reason'
+
+        # Fast-return on unresponsive target HWND
+        $rHung = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -Detailed -IsValidWindowScript { param($w) $true } -IsForegroundScript { param($w) $false } -IsResponsiveScript { param($w) $false } -UipiProbeScript { param($w) $snapNormal } -TryActivateScript { param($w) $true } -SleepScript $noSleep
+        Assert-Equal $rHung.Succeeded $false '24c unresponsive Succeeded=false'
+        Assert-Equal $rHung.Attempts 0 '24c unresponsive Attempts=0'
+        Assert-Equal $rHung.RetrySleeps 0 '24c unresponsive RetrySleeps=0'
+        Assert-Equal $rHung.Reason 'unresponsive' '24c unresponsive Reason'
+
+        # Fast-return on UIPI-elevated foreground blocker (0 attempts, 0 retry sleeps)
+        $rUipiBlock = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -Detailed -IsValidWindowScript { param($w) $true } -IsForegroundScript { param($w) $false } -IsResponsiveScript { param($w) $true } -UipiProbeScript { param($w) $snapElevatedVm } -TryActivateScript { param($w) $true } -SleepScript $noSleep
+        Assert-Equal $rUipiBlock.Succeeded $false '24c uipi_blocked Succeeded=false'
+        Assert-Equal $rUipiBlock.Attempts 0 '24c uipi_blocked Attempts=0'
+        Assert-Equal $rUipiBlock.RetrySleeps 0 '24c uipi_blocked RetrySleeps=0'
+        Assert-Equal $rUipiBlock.Reason 'uipi_blocked' '24c uipi_blocked Reason'
+        Assert-Equal $rUipiBlock.UipiInfo.ProcessName 'vmconnect' '24c uipi_blocked UipiInfo populated'
+
+        # Transient non-elevated thief (ShellExperienceHost): fails attempt 1, succeeds attempt 2
+        $snapShellToast = [ordered]@{
+            Hwnd               = 0x77777
+            WindowTitle        = 'New notification'
+            ClassName          = 'Windows.UI.Core.CoreWindow'
+            Pid                = 5555
+            ProcessName        = 'ShellExperienceHost'
+            SelfPid            = 1000
+            IsElevated         = $false
+            IntegrityRid       = 0x2000
+            CallerIsElevated   = $false
+            CallerIntegrityRid = 0x2000
+            Win32Error         = 0
+        }
+        $actCount = [ref]0
+        $fgNow = [ref]$false
+        $retrySleepsLog = New-Object System.Collections.ArrayList
+        $rTransOk = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -MaxAttempts 3 -RetryDelayMs 400 -Detailed `
+            -IsValidWindowScript { param($w) $true } `
+            -IsForegroundScript { param($w) $fgNow.Value } `
+            -IsResponsiveScript { param($w) $true } `
+            -UipiProbeScript { param($w) $snapShellToast } `
+            -TryActivateScript {
+                param($w)
+                $actCount.Value++
+                if ($actCount.Value -ge 2) {
+                    $fgNow.Value = $true
+                    return $true
+                }
+                return $false
+            } `
+            -SleepScript { param($ms) [void]$retrySleepsLog.Add($ms) }
+        Assert-Equal $rTransOk.Succeeded $true '24c transient ShellExperienceHost recovery Succeeded=true'
+        Assert-Equal $rTransOk.Attempts 2 '24c transient recovery Attempts=2'
+        Assert-Equal $rTransOk.RetrySleeps 1 '24c transient recovery RetrySleeps=1'
+        Assert-Equal $rTransOk.Reason 'activated' '24c transient recovery Reason=activated'
+        Assert-Equal $retrySleepsLog.Count 1 '24c transient recovery slept once'
+        Assert-Equal ([int]$retrySleepsLog[0]) 400 '24c transient recovery sleep=400ms'
+
+        # Non-detailed backwards-compatible bool return on transient recovery
+        $actCountBool = [ref]0
+        $fgNowBool = [ref]$false
+        $rTransBool = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -MaxAttempts 3 -RetryDelayMs 400 `
+            -IsValidWindowScript { param($w) $true } `
+            -IsForegroundScript { param($w) $fgNowBool.Value } `
+            -IsResponsiveScript { param($w) $true } `
+            -UipiProbeScript { param($w) $snapShellToast } `
+            -TryActivateScript {
+                param($w)
+                $actCountBool.Value++
+                if ($actCountBool.Value -ge 2) { $fgNowBool.Value = $true; return $true }
+                return $false
+            } `
+            -SleepScript $noSleep
+        Assert-Equal $rTransBool $true '24c non-Detailed bool return on transient recovery'
+
+        # Persistent non-elevated focus thief exhausts all 3 attempts with 2 retry sleeps
+        $exhaustSleeps = New-Object System.Collections.ArrayList
+        $rExhaust = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -MaxAttempts 3 -RetryDelayMs 400 -Detailed `
+            -IsValidWindowScript { param($w) $true } `
+            -IsForegroundScript { param($w) $false } `
+            -IsResponsiveScript { param($w) $true } `
+            -UipiProbeScript { param($w) $snapShellToast } `
+            -TryActivateScript { param($w) $false } `
+            -SleepScript { param($ms) [void]$exhaustSleeps.Add($ms) }
+        Assert-Equal $rExhaust.Succeeded $false '24c persistent non-elevated thief Succeeded=false'
+        Assert-Equal $rExhaust.Attempts 3 '24c persistent thief Attempts=3'
+        Assert-Equal $rExhaust.RetrySleeps 2 '24c persistent thief RetrySleeps=2'
+        Assert-Equal $rExhaust.Reason 'retries_exhausted' '24c persistent thief Reason=retries_exhausted'
+        Assert-Equal $exhaustSleeps.Count 2 '24c persistent thief slept twice'
+
+        # Mid-retry UIPI elevation aborts immediately before sleeping
+        $uipiCallsMid = [ref]0
+        $midSleeps = New-Object System.Collections.ArrayList
+        $rMidUipi = Invoke-CpForceForegroundWindow -Hwnd $fakeHwnd -MaxAttempts 3 -RetryDelayMs 400 -Detailed `
+            -IsValidWindowScript { param($w) $true } `
+            -IsForegroundScript { param($w) $false } `
+            -IsResponsiveScript { param($w) $true } `
+            -UipiProbeScript {
+                param($w)
+                $uipiCallsMid.Value++
+                if ($uipiCallsMid.Value -eq 1) { return $snapShellToast }
+                return $snapElevatedVm
+            } `
+            -TryActivateScript { param($w) $false } `
+            -SleepScript { param($ms) [void]$midSleeps.Add($ms) }
+        Assert-Equal $rMidUipi.Succeeded $false '24c mid-retry UIPI elevation Succeeded=false'
+        Assert-Equal $rMidUipi.Attempts 1 '24c mid-retry UIPI elevation Attempts=1'
+        Assert-Equal $rMidUipi.RetrySleeps 0 '24c mid-retry UIPI elevation RetrySleeps=0 (aborts before sleep)'
+        Assert-Equal $rMidUipi.Reason 'uipi_blocked' '24c mid-retry UIPI elevation Reason=uipi_blocked'
+        Assert-Equal $midSleeps.Count 0 '24c mid-retry UIPI elevation must not sleep'
+
+        # 24d. cp_lock.ps1 pre-launch UIPI gate subprocess verification (isolated per-child env override)
+        $b24  = Assert-InSandbox (Join-Path $SandboxRoot 't24_broker')
+        $wt24 = Assert-InSandbox (Join-Path $SandboxRoot 't24_wt')
+        $gd24 = Assert-InSandbox (Join-Path $SandboxRoot 't24_gd')
+        $sd24 = Assert-InSandbox (Join-Path $SandboxRoot 't24_saves')
+        foreach ($d in @($b24, $wt24, $gd24, $sd24)) {
+            [System.IO.Directory]::CreateDirectory($d) | Out-Null
+        }
+
+        $elevJson = ($snapElevatedVm | ConvertTo-Json -Compress)
+        $normJson = ($snapNormal | ConvertTo-Json -Compress)
+        $transArrJson = (@($snapElevatedVm, $snapNormal) | ConvertTo-Json -Compress)
+
+        # 24d-1: gitl_live_test without -Skip Desktop + elevated foreground -> fails fast exit 23 with UIPI_FOREGROUND_BLOCKED
+        $r24Block = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt24, '-BrokerRoot', $b24, '-GameDir', $gd24, '-SavedGamesDir', $sd24, '-GameProcessName', $MockProcName, '-CooldownSeconds', '0', '-AcquireTimeoutSeconds', '5', '-Skip', 'Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'SHOULD_NOT_RUN') -Environment @{ CP_LOCK_TEST_UIPI_FG_JSON = $elevJson }
+        Assert-Equal $r24Block.ExitCode 23 "24d-1 gitl_live_test elevated foreground must exit 23 (stderr=$($r24Block.Stderr))"
+        Assert-True ($r24Block.Stderr -match 'UIPI_FOREGROUND_BLOCKED') "24d-1 expected UIPI_FOREGROUND_BLOCKED diagnostic, got: $($r24Block.Stderr)"
+        Assert-True ($r24Block.Stderr -match 'vmconnect') "24d-1 expected vmconnect process name in diagnostic, got: $($r24Block.Stderr)"
+        Assert-True ($r24Block.Stdout -notmatch 'SHOULD_NOT_RUN') '24d-1 payload must not execute when UIPI-blocked'
+
+        # 24d-2: gitl_live_test WITH -Skip Desktop + elevated foreground -> bypasses UIPI gate and exits 0
+        $r24Skip = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt24, '-BrokerRoot', $b24, '-GameDir', $gd24, '-SavedGamesDir', $sd24, '-GameProcessName', $MockProcName, '-CooldownSeconds', '0', '-AcquireTimeoutSeconds', '5', '-Skip', 'Desktop,Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'SKIP_DESKTOP_OK') -Environment @{ CP_LOCK_TEST_UIPI_FG_JSON = $elevJson }
+        Assert-Equal $r24Skip.ExitCode 0 "24d-2 -Skip Desktop must bypass UIPI gate (stderr=$($r24Skip.Stderr))"
+        Assert-True ($r24Skip.Stdout -match 'SKIP_DESKTOP_OK') '24d-2 expected SKIP_DESKTOP_OK'
+
+        # 24d-3: blender_mcp_session without -Skip Desktop + elevated foreground -> NEVER triggers UIPI gate
+        $r24Blender = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'blender_mcp_session', '-Worktree', $wt24, '-BrokerRoot', $b24, '-GameProcessName', $MockProcName, '-CooldownSeconds', '0', '-AcquireTimeoutSeconds', '5', '-Skip', 'Vram', '-Command', 'cmd.exe', '/c', 'echo', 'BLENDER_NO_UIPI_OK') -Environment @{ CP_LOCK_TEST_UIPI_FG_JSON = $elevJson }
+        Assert-True ($r24Blender.Stderr -notmatch 'UIPI_FOREGROUND_BLOCKED') "24d-3 blender_mcp_session must never trigger UIPI gate (stderr=$($r24Blender.Stderr))"
+        if ($r24Blender.ExitCode -eq 0) {
+            Assert-True ($r24Blender.Stdout -match 'BLENDER_NO_UIPI_OK') '24d-3 expected BLENDER_NO_UIPI_OK when desktop probe passes'
+        } else {
+            Assert-True ($r24Blender.Stderr -match 'Desktop probe failed') "24d-3 blender_mcp_session unexpected failure exit=$($r24Blender.ExitCode) stderr=$($r24Blender.Stderr)"
+        }
+
+        # 24d-4: gitl_live_test without -Skip Desktop + normal non-elevated foreground -> NEVER triggers UIPI gate
+        $r24Norm = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt24, '-BrokerRoot', $b24, '-GameDir', $gd24, '-SavedGamesDir', $sd24, '-GameProcessName', $MockProcName, '-CooldownSeconds', '0', '-AcquireTimeoutSeconds', '5', '-Skip', 'Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'NORMAL_FG_OK') -Environment @{ CP_LOCK_TEST_UIPI_FG_JSON = $normJson }
+        Assert-True ($r24Norm.Stderr -notmatch 'UIPI_FOREGROUND_BLOCKED') "24d-4 normal non-elevated foreground must never trigger UIPI gate (stderr=$($r24Norm.Stderr))"
+        if ($r24Norm.ExitCode -eq 0) {
+            Assert-True ($r24Norm.Stdout -match 'NORMAL_FG_OK') '24d-4 expected NORMAL_FG_OK when desktop probe passes'
+        } else {
+            Assert-True ($r24Norm.Stderr -match 'Desktop probe failed') "24d-4 normal foreground unexpected failure exit=$($r24Norm.ExitCode) stderr=$($r24Norm.Stderr)"
+        }
+
+        # 24d-5: gitl_live_test without -Skip Desktop + transient elevated flash clearing on 100ms confirm -> does not block
+        $r24Trans = Invoke-CpLockSync -ArgList @('run', '-LockProfile', 'gitl_live_test', '-Worktree', $wt24, '-BrokerRoot', $b24, '-GameDir', $gd24, '-SavedGamesDir', $sd24, '-GameProcessName', $MockProcName, '-CooldownSeconds', '0', '-AcquireTimeoutSeconds', '5', '-Skip', 'Vram,Version,SteamDialog', '-Command', 'cmd.exe', '/c', 'echo', 'TRANSIENT_CLEAR_OK') -Environment @{ CP_LOCK_TEST_UIPI_FG_JSON = $transArrJson }
+        Assert-True ($r24Trans.Stderr -notmatch 'UIPI_FOREGROUND_BLOCKED') "24d-5 transient elevated flash clearing on confirm must not trigger UIPI gate (stderr=$($r24Trans.Stderr))"
+        if ($r24Trans.ExitCode -eq 0) {
+            Assert-True ($r24Trans.Stdout -match 'TRANSIENT_CLEAR_OK') '24d-5 expected TRANSIENT_CLEAR_OK when desktop probe passes'
+        } else {
+            Assert-True ($r24Trans.Stderr -match 'Desktop probe failed') "24d-5 transient clear unexpected failure exit=$($r24Trans.ExitCode) stderr=$($r24Trans.Stderr)"
+        }
+    }
+
+    # -----------------------------------------------------------------------
+    # Test 25: Shared Invoke-CpAutoSkipSpaceIfNeeded Gating Matrix
+    # -----------------------------------------------------------------------
+    Run-TestCase 'Test 25: Invoke-CpAutoSkipSpaceIfNeeded Gating Matrix' {
+        Import-Module (Join-Path $ToolsDir 'CpGitlCommon.psm1') -DisableNameChecking -Force
+
+        $t25Dir = Assert-InSandbox (Join-Path $SandboxRoot 't25_autoskip')
+        [System.IO.Directory]::CreateDirectory($t25Dir) | Out-Null
+        $readyPath = Assert-InSandbox (Join-Path $t25Dir 'gitl_ready.json')
+        $fakeHwnd = New-Object System.IntPtr 0x54321
+        $baseUtc = [DateTime]::SpecifyKind([DateTime]::new(2027, 1, 2, 12, 0, 0), [DateTimeKind]::Utc)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+        $writeReady = {
+            param([hashtable]$Payload)
+            $json = $Payload | ConvertTo-Json -Compress
+            [System.IO.File]::WriteAllText($readyPath, $json, $utf8NoBom)
+        }
+
+        $pulseLog = New-Object System.Collections.ArrayList
+        $mockSendOk = {
+            param([IntPtr]$w, [bool]$tryAct)
+            [void]$pulseLog.Add([pscustomobject]@{ Hwnd = $w; TryActivate = $tryAct })
+            return $true
+        }
+
+        # 25a. Critical inMenu=true regression: MUST STILL FIRE when simAdvancing=false && onMainMenu=false
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $false
+            inEngagement     = $false
+            inInitUser       = $false
+            loadingSkipReady = $true
+            inInitialLoading = $false
+        }
+        $pulseLog.Clear()
+        $stInMenu = @{}
+        $rInMenu = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc $baseUtc -State $stInMenu -SendPulseScript $mockSendOk
+        Assert-Equal $rInMenu.NeedsSpace $true '25a inMenu=true with loadingSkipReady must set NeedsSpace=true'
+        Assert-Equal $rInMenu.Attempted $true '25a inMenu=true with loadingSkipReady must set Attempted=true'
+        Assert-Equal $rInMenu.Sent $true '25a inMenu=true with loadingSkipReady must send Space pulse'
+        Assert-Equal $rInMenu.Reason 'loading_skip_ready' '25a inMenu=true reason'
+        Assert-Equal $pulseLog.Count 1 '25a inMenu=true must invoke SendPulseScript once'
+        Assert-Equal $pulseLog[0].Hwnd $fakeHwnd '25a explicit -Hwnd must be forwarded'
+
+        # 25a-2. Patch 2.51 save-load briefing screen: inMenu=true, isPreGame=false, all screen flags false, AllowLoadingSkipPulse=true
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $false
+            inEngagement     = $false
+            inInitUser       = $false
+            loadingSkipReady = $false
+            inInitialLoading = $false
+        }
+        $pulseLog.Clear()
+        $stBrief = @{}
+        $rBrief = Invoke-CpAutoSkipSpaceIfNeeded -ModDir $t25Dir -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -NowUtc $baseUtc -State $stBrief -SendPulseScript $mockSendOk
+        Assert-Equal $rBrief.NeedsSpace $true '25a-2 briefing inMenu=true + AllowLoadingSkipPulse && !isPreGame NeedsSpace=true'
+        Assert-Equal $rBrief.Attempted $true '25a-2 briefing Attempted=true'
+        Assert-Equal $rBrief.Sent $true '25a-2 briefing Sent=true'
+        Assert-Equal $rBrief.Reason 'allow_loading_skip_post_pregame' '25a-2 briefing Reason'
+        Assert-Equal $pulseLog.Count 1 '25a-2 -ModDir resolution must pulse once'
+
+        # 25b. simAdvancing=true suppression (even when every trigger flag + inMenu + AllowLoadingSkipPulse are true)
+        & $writeReady @{
+            simAdvancing     = $true
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $false
+            inEngagement     = $true
+            inInitUser       = $true
+            loadingSkipReady = $true
+            inInitialLoading = $true
+        }
+        $pulseLog.Clear()
+        $stSimAdv = @{ SimStalledSinceUtc = $baseUtc.AddSeconds(-10) }
+        $rSimAdv = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc ($baseUtc.AddSeconds(-20)) -NowUtc $baseUtc -State $stSimAdv -SendPulseScript $mockSendOk
+        Assert-Equal $rSimAdv.NeedsSpace $false '25b simAdvancing=true must suppress NeedsSpace'
+        Assert-Equal $rSimAdv.Attempted $false '25b simAdvancing=true must not attempt'
+        Assert-Equal $rSimAdv.Sent $false '25b simAdvancing=true must not send'
+        Assert-Equal $rSimAdv.Reason 'sim_advancing' '25b simAdvancing=true reason'
+        Assert-Equal $stSimAdv['SimStalledSinceUtc'] ([DateTime]::MinValue) '25b simAdvancing=true must reset SimStalledSinceUtc'
+        Assert-Equal $pulseLog.Count 0 '25b simAdvancing=true must emit 0 pulses'
+
+        # 25c. onMainMenu=true suppression (even when every trigger flag + AllowLoadingSkipPulse are true)
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $true
+            inMenu           = $true
+            isPreGame        = $false
+            inEngagement     = $true
+            inInitUser       = $true
+            loadingSkipReady = $true
+            inInitialLoading = $true
+        }
+        $pulseLog.Clear()
+        $stMainMenu = @{ SimStalledSinceUtc = $baseUtc.AddSeconds(-10) }
+        $rMainMenu = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc ($baseUtc.AddSeconds(-20)) -NowUtc $baseUtc -State $stMainMenu -SendPulseScript $mockSendOk
+        Assert-Equal $rMainMenu.NeedsSpace $false '25c onMainMenu=true must suppress NeedsSpace'
+        Assert-Equal $rMainMenu.Attempted $false '25c onMainMenu=true must not attempt'
+        Assert-Equal $rMainMenu.Sent $false '25c onMainMenu=true must not send'
+        Assert-Equal $rMainMenu.Reason 'on_main_menu' '25c onMainMenu=true reason'
+        Assert-Equal $stMainMenu['SimStalledSinceUtc'] ([DateTime]::MinValue) '25c onMainMenu=true must reset SimStalledSinceUtc'
+        Assert-Equal $pulseLog.Count 0 '25c onMainMenu=true must emit 0 pulses'
+
+        # 25d. Individual screen triggers (isPreGame=true, AllowLoadingSkipPulse=false so only the specific flag fires)
+        $triggerCases = @(
+            @{ Flag = 'inEngagement';     ExpectedReason = 'in_engagement' },
+            @{ Flag = 'inInitUser';       ExpectedReason = 'in_init_user' },
+            @{ Flag = 'loadingSkipReady'; ExpectedReason = 'loading_skip_ready' },
+            @{ Flag = 'inInitialLoading'; ExpectedReason = 'in_initial_loading' }
+        )
+        foreach ($tc in $triggerCases) {
+            $payload = @{
+                simAdvancing     = $false
+                onMainMenu       = $false
+                inMenu           = $true
+                isPreGame        = $true
+                inEngagement     = $false
+                inInitUser       = $false
+                loadingSkipReady = $false
+                inInitialLoading = $false
+            }
+            $payload[$tc.Flag] = $true
+            & $writeReady $payload
+            $pulseLog.Clear()
+            $rTrig = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc $baseUtc -State @{} -SendPulseScript $mockSendOk
+            Assert-Equal $rTrig.NeedsSpace $true "25d $($tc.Flag) NeedsSpace=true"
+            Assert-Equal $rTrig.Attempted $true "25d $($tc.Flag) Attempted=true"
+            Assert-Equal $rTrig.Sent $true "25d $($tc.Flag) Sent=true"
+            Assert-Equal $rTrig.Reason $tc.ExpectedReason "25d $($tc.Flag) Reason"
+            Assert-Equal $pulseLog.Count 1 "25d $($tc.Flag) pulses once"
+        }
+
+        # Negative control: isPreGame=true, all screen flags false, AllowLoadingSkipPulse=true, no BootStartUtc -> no trigger
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $true
+            inEngagement     = $false
+            inInitUser       = $false
+            loadingSkipReady = $false
+            inInitialLoading = $false
+        }
+        $pulseLog.Clear()
+        $rNoTrig = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -NowUtc $baseUtc -State @{} -SendPulseScript $mockSendOk
+        Assert-Equal $rNoTrig.NeedsSpace $false '25d pregame with no flags and no BootStartUtc must not pulse'
+        Assert-Equal $rNoTrig.Reason 'no_trigger' '25d negative control reason'
+        Assert-Equal $pulseLog.Count 0 '25d negative control 0 pulses'
+
+        # 25e. >= 3.0s post-pregame sim-stall fallback + reset on simAdvancing, onMainMenu, and isPreGame
+        $stallPayload = @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $false
+            inEngagement     = $false
+            inInitUser       = $false
+            loadingSkipReady = $false
+            inInitialLoading = $false
+        }
+        & $writeReady $stallPayload
+        $pulseLog.Clear()
+        $stStall = @{}
+        $rSt0 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc $baseUtc -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rSt0.NeedsSpace $false '25e t=0.0s must not fire yet'
+        Assert-Equal $stStall['SimStalledSinceUtc'] $baseUtc '25e t=0.0s records SimStalledSinceUtc'
+
+        $rSt29 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(2.9)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rSt29.NeedsSpace $false '25e t=2.9s (< 3.0s) must not fire'
+
+        $rSt30 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(3.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rSt30.NeedsSpace $true '25e t=3.0s (>= 3.0s) must set NeedsSpace=true'
+        Assert-Equal $rSt30.Attempted $true '25e t=3.0s Attempted=true'
+        Assert-Equal $rSt30.Sent $true '25e t=3.0s Sent=true'
+        Assert-Equal $rSt30.Reason 'sim_stalled' '25e t=3.0s Reason=sim_stalled'
+        Assert-Equal $pulseLog.Count 1 '25e t=3.0s emitted 1 pulse'
+
+        # Reset via simAdvancing=true (even inside 1.5s throttle window!) -> requires fresh 3.0s stall
+        & $writeReady @{ simAdvancing = $true; onMainMenu = $false; isPreGame = $false }
+        $rReset1 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(3.5)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rReset1.Reason 'sim_advancing' '25e simAdvancing inside throttle window still resets stall'
+        Assert-Equal $stStall['SimStalledSinceUtc'] ([DateTime]::MinValue) '25e SimStalledSinceUtc reset by simAdvancing'
+
+        & $writeReady $stallPayload
+        $rAfter1 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(5.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rAfter1.NeedsSpace $false '25e fresh stall starts at t=5.0s'
+        $rAfter2 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(7.9)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rAfter2.NeedsSpace $false '25e t=7.9s (2.9s after reset) must not fire'
+
+        # Reset via onMainMenu=true -> requires fresh 3.0s stall
+        & $writeReady @{ simAdvancing = $false; onMainMenu = $true; isPreGame = $false }
+        $rReset2 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(8.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rReset2.Reason 'on_main_menu' '25e onMainMenu resets stall'
+        Assert-Equal $stStall['SimStalledSinceUtc'] ([DateTime]::MinValue) '25e SimStalledSinceUtc reset by onMainMenu'
+
+        & $writeReady $stallPayload
+        $rAfter3 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(9.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rAfter3.NeedsSpace $false '25e fresh stall starts at t=9.0s'
+        $rAfter4 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(12.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rAfter4.NeedsSpace $true '25e t=12.0s (3.0s after second reset) fires'
+        Assert-Equal $rAfter4.Sent $true '25e t=12.0s Sent=true'
+        Assert-Equal $rAfter4.Reason 'sim_stalled' '25e t=12.0s Reason=sim_stalled'
+
+        # Reset via isPreGame=true
+        & $writeReady @{ simAdvancing = $false; onMainMenu = $false; isPreGame = $true }
+        $rReset3 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -NowUtc ($baseUtc.AddSeconds(13.0)) -State $stStall -SendPulseScript $mockSendOk
+        Assert-Equal $rReset3.NeedsSpace $false '25e isPreGame=true does not fire'
+        Assert-Equal $stStall['SimStalledSinceUtc'] ([DateTime]::MinValue) '25e SimStalledSinceUtc reset by isPreGame'
+
+        # 25f. >= 8.0s BootStartUtc fallback (both missing gitl_ready.json and pregame gitl_ready.json)
+        $missingReadyPath = Assert-InSandbox (Join-Path $t25Dir 'missing_ready.json')
+        if ([System.IO.File]::Exists($missingReadyPath)) { [System.IO.File]::Delete($missingReadyPath) }
+        $pulseLog.Clear()
+        $stBootMiss = @{}
+        $rBm79 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $missingReadyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc $baseUtc -NowUtc ($baseUtc.AddSeconds(7.9)) -State $stBootMiss -SendPulseScript $mockSendOk
+        Assert-Equal $rBm79.NeedsSpace $false '25f missing ready at 7.9s must not pulse'
+        Assert-Equal $rBm79.Reason 'ready_missing' '25f missing ready at 7.9s reason'
+
+        $rBm80 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $missingReadyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc $baseUtc -NowUtc ($baseUtc.AddSeconds(8.0)) -State $stBootMiss -SendPulseScript $mockSendOk
+        Assert-Equal $rBm80.NeedsSpace $true '25f missing ready at 8.0s must set NeedsSpace=true'
+        Assert-Equal $rBm80.Attempted $true '25f missing ready at 8.0s Attempted=true'
+        Assert-Equal $rBm80.Sent $true '25f missing ready at 8.0s Sent=true'
+        Assert-Equal $rBm80.Reason 'boot_fallback_missing_ready' '25f missing ready at 8.0s reason'
+
+        $rBmDis = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $missingReadyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $false -BootStartUtc $baseUtc -NowUtc ($baseUtc.AddSeconds(20.0)) -State @{} -SendPulseScript $mockSendOk
+        Assert-Equal $rBmDis.NeedsSpace $false '25f missing ready with AllowLoadingSkipPulse=false must never pulse'
+
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $true
+            inEngagement     = $false
+            inInitUser       = $false
+            loadingSkipReady = $false
+            inInitialLoading = $false
+        }
+        $pulseLog.Clear()
+        $stBootPre = @{}
+        $rBp79 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc $baseUtc -NowUtc ($baseUtc.AddSeconds(7.9)) -State $stBootPre -SendPulseScript $mockSendOk
+        Assert-Equal $rBp79.NeedsSpace $false '25f pregame at 7.9s must not pulse'
+
+        $rBp80 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -AllowLoadingSkipPulse $true -BootStartUtc $baseUtc -NowUtc ($baseUtc.AddSeconds(8.0)) -State $stBootPre -SendPulseScript $mockSendOk
+        Assert-Equal $rBp80.NeedsSpace $true '25f pregame at 8.0s must set NeedsSpace=true'
+        Assert-Equal $rBp80.Attempted $true '25f pregame at 8.0s Attempted=true'
+        Assert-Equal $rBp80.Sent $true '25f pregame at 8.0s Sent=true'
+        Assert-Equal $rBp80.Reason 'boot_fallback_pregame' '25f pregame at 8.0s reason'
+
+        # 25g. 1.5s pulse throttle progression
+        & $writeReady @{
+            simAdvancing     = $false
+            onMainMenu       = $false
+            inMenu           = $true
+            isPreGame        = $true
+            inEngagement     = $true
+        }
+        $pulseLog.Clear()
+        $stThr = @{}
+        $rT0 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc $baseUtc -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT0.Attempted $true '25g t=0.0s Attempted=true'
+        Assert-Equal $rT0.Sent $true '25g t=0.0s Sent=true'
+
+        $rT05 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(0.5)) -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT05.NeedsSpace $true '25g t=0.5s NeedsSpace=true'
+        Assert-Equal $rT05.Attempted $false '25g t=0.5s throttled Attempted=false'
+        Assert-Equal $rT05.Sent $false '25g t=0.5s throttled Sent=false'
+        Assert-Equal $rT05.Reason 'throttled' '25g t=0.5s Reason=throttled'
+
+        $rT149 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(1.49)) -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT149.Attempted $false '25g t=1.49s still throttled'
+        Assert-Equal $rT149.Reason 'throttled' '25g t=1.49s Reason=throttled'
+
+        $rT150 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(1.5)) -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT150.Attempted $true '25g t=1.50s unthrottled Attempted=true'
+        Assert-Equal $rT150.Sent $true '25g t=1.50s Sent=true'
+
+        $rT299 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(2.99)) -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT299.Attempted $false '25g t=2.99s throttled again'
+
+        $rT300 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(3.0)) -State $stThr -SendPulseScript $mockSendOk
+        Assert-Equal $rT300.Attempted $true '25g t=3.00s unthrottled again'
+        Assert-Equal $pulseLog.Count 3 '25g throttle progression must emit exactly 3 pulses'
+
+        # 25h. Transient malformed JSON read tolerance, TargetPid resolution, no_window, and send_failed throttle
+        [System.IO.File]::WriteAllText($readyPath, '{truncated_mid_write', $utf8NoBom)
+        $rCorr = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc $baseUtc -State @{} -SendPulseScript $mockSendOk
+        Assert-Equal $rCorr.NeedsSpace $false '25h malformed transient JSON must not pulse or throw'
+        Assert-Equal $rCorr.Attempted $false '25h malformed transient JSON Attempted=false'
+        Assert-Equal $rCorr.Reason 'ready_read_transient' '25h malformed transient JSON Reason'
+
+        & $writeReady @{ simAdvancing = $false; onMainMenu = $false; inEngagement = $true }
+        $pulseLog.Clear()
+        $stNoWin = @{}
+        $rNoWin = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -TargetPid 999999 -NowUtc $baseUtc -State $stNoWin -SendPulseScript $mockSendOk
+        Assert-Equal $rNoWin.NeedsSpace $true '25h missing TargetPid window sets NeedsSpace=true'
+        Assert-Equal $rNoWin.Attempted $false '25h missing TargetPid window sets Attempted=false'
+        Assert-Equal $rNoWin.Sent $false '25h missing TargetPid window sets Sent=false'
+        Assert-Equal $rNoWin.Reason 'no_window' '25h missing TargetPid window Reason=no_window'
+        Assert-Equal $stNoWin['LastSpacePulseUtc'] ([DateTime]::MinValue) '25h no_window must not consume throttle timestamp'
+        Assert-Equal $pulseLog.Count 0 '25h no_window must not invoke SendPulseScript'
+
+        $capturedPid = [ref]0
+        $resolvedHwnd = New-Object System.IntPtr 0x67890
+        $rPidRes = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -TargetPid 4242 -NowUtc $baseUtc -State @{} `
+            -ResolveHwndScript { param($resolvedPid, $procName) $capturedPid.Value = $resolvedPid; return $resolvedHwnd } `
+            -SendPulseScript $mockSendOk
+        Assert-Equal $capturedPid.Value 4242 '25h TargetPid forwarded to HWND resolver'
+        Assert-Equal $rPidRes.Sent $true '25h resolved TargetPid window sent pulse'
+        Assert-Equal $pulseLog[0].Hwnd $resolvedHwnd '25h resolved HWND forwarded to SendPulseScript'
+
+        $stFail = @{}
+        $rFail1 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc $baseUtc -State $stFail -SendPulseScript { param($w, $a) $false }
+        Assert-Equal $rFail1.NeedsSpace $true '25h failed pulse NeedsSpace=true'
+        Assert-Equal $rFail1.Attempted $true '25h failed pulse Attempted=true'
+        Assert-Equal $rFail1.Sent $false '25h failed pulse Sent=false'
+        Assert-Equal $rFail1.Reason 'send_failed:in_engagement' '25h failed pulse Reason'
+        $rFail2 = Invoke-CpAutoSkipSpaceIfNeeded -ReadyPath $readyPath -Hwnd $fakeHwnd -NowUtc ($baseUtc.AddSeconds(0.5)) -State $stFail -SendPulseScript { param($w, $a) $true }
+        Assert-Equal $rFail2.Attempted $false '25h failed pulse still engages 1.5s throttle'
+        Assert-Equal $rFail2.Reason 'throttled' '25h post-failure immediate retry throttled'
+    }
 } finally {
     foreach ($p in @($TrackedProcs)) {
         try {
@@ -2025,6 +3339,10 @@ Remove-CpWarmSessionRecord -BrokerRoot '$bRoot21gEsc'
 }
 
 Write-Output ("SUMMARY: passed={0} failed={1} elapsed={2:N2}s" -f $PassCount, $FailCount, $SuiteSw.Elapsed.TotalSeconds)
+if ((-not [string]::IsNullOrWhiteSpace($Filter)) -and (($PassCount + $FailCount) -eq 0)) {
+    Write-Output ("ERROR: -Filter '{0}' matched 0 test cases." -f $Filter)
+    exit 1
+}
 if ($FailCount -gt 0) {
     exit 1
 }

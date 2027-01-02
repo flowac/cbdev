@@ -175,6 +175,110 @@ function Get-StringSha256Hex {
     }
 }
 
+function Read-JsonFileShared {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaxAttempts = 6,
+        [int]$BaseDelayMs = 15
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return [pscustomobject]@{ Status = 'Missing'; Value = $null; Error = '' }
+    }
+    if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+    if ($BaseDelayMs -lt 0) { $BaseDelayMs = 0 }
+
+    $existedOnEntry = [System.IO.File]::Exists($Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $lastStatus = 'IoError'
+    $lastErr = ''
+    $parseFailures = 0
+    $missingFailures = 0
+    $maxTransientSubAttempts = [Math]::Min(3, $MaxAttempts)
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $raw = $null
+        $readOk = $false
+        $fs = $null
+        $sr = $null
+        try {
+            $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+            $raw = $sr.ReadToEnd()
+            $readOk = $true
+        } catch {
+            $ex = $_.Exception
+            while ($null -ne $ex.InnerException -and (($ex -is [System.Management.Automation.MethodInvocationException]) -or ($ex -is [System.Reflection.TargetInvocationException]))) {
+                $ex = $ex.InnerException
+            }
+            $lastErr = $ex.Message
+            if (($ex -is [System.IO.FileNotFoundException]) -or ($ex -is [System.IO.DirectoryNotFoundException])) {
+                $lastStatus = 'Missing'
+                $missingFailures++
+                if ((-not $existedOnEntry) -or ($missingFailures -ge $maxTransientSubAttempts) -or ($attempt -eq $MaxAttempts)) {
+                    return [pscustomobject]@{ Status = 'Missing'; Value = $null; Error = $lastErr }
+                }
+            } elseif (($ex -is [System.IO.IOException]) -or ($ex -is [System.UnauthorizedAccessException])) {
+                $lastStatus = 'IoError'
+                if ($attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'IoError'; Value = $null; Error = $lastErr }
+                }
+            } else {
+                $lastStatus = 'IoError'
+                if ($attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'IoError'; Value = $null; Error = $lastErr }
+                }
+            }
+        } finally {
+            if ($null -ne $sr) {
+                try { $sr.Dispose() } catch {}
+            }
+            if ($null -ne $fs) {
+                try { $fs.Dispose() } catch {}
+            }
+        }
+
+        if ($readOk) {
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                $parseFailures++
+                $lastStatus = 'ParseError'
+                $lastErr = 'Empty JSON content'
+                if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                }
+            } else {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $raw
+                    if ($null -eq $parsed) {
+                        $parseFailures++
+                        $lastStatus = 'ParseError'
+                        $lastErr = 'JSON parsed to null'
+                        if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                            return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                        }
+                    } else {
+                        return [pscustomobject]@{ Status = 'Ok'; Value = $parsed; Error = '' }
+                    }
+                } catch {
+                    $parseFailures++
+                    $lastStatus = 'ParseError'
+                    $lastErr = $_.Exception.Message
+                    if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                        return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                    }
+                }
+            }
+        }
+
+        if ($attempt -lt $MaxAttempts -and $BaseDelayMs -gt 0) {
+            $delayCap = [Math]::Max(35, $BaseDelayMs)
+            $sleepMs = [Math]::Min($delayCap, $BaseDelayMs + (5 * ($attempt - 1)))
+            Start-Sleep -Milliseconds $sleepMs
+        }
+    }
+
+    return [pscustomobject]@{ Status = $lastStatus; Value = $null; Error = $lastErr }
+}
+
 function Write-AtomicFileCopy {
     param(
         [string]$SrcPath,
@@ -187,16 +291,19 @@ function Write-AtomicFileCopy {
     $tmp = "{0}.tmp.{1}.{2}" -f $DstPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
     [System.IO.File]::Copy($SrcPath, $tmp, $true)
     try {
-        $maxAttempts = 5
+        $maxAttempts = 8
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
+                if (-not [System.IO.File]::Exists($tmp)) {
+                    [System.IO.File]::Copy($SrcPath, $tmp, $true)
+                }
                 if ([System.IO.File]::Exists($DstPath)) {
                     [System.IO.File]::Replace($tmp, $DstPath, [NullString]::Value)
                 } else {
                     [System.IO.File]::Move($tmp, $DstPath)
                 }
                 return
-            } catch [System.IO.IOException] {
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
                 if ($attempt -eq $maxAttempts) { throw }
                 Start-Sleep -Milliseconds (50 * $attempt)
             }
@@ -217,27 +324,25 @@ function Write-AtomicText {
     if (-not [System.IO.Directory]::Exists($parent)) {
         [System.IO.Directory]::CreateDirectory($parent) | Out-Null
     }
-    $tmp = "{0}.tmp.{1}.{2}" -f $DstPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
-    try {
-        $maxAttempts = 5
-        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-            try {
-                if ([System.IO.File]::Exists($DstPath)) {
-                    [System.IO.File]::Replace($tmp, $DstPath, [NullString]::Value)
-                } else {
-                    [System.IO.File]::Move($tmp, $DstPath)
-                }
-                return
-            } catch [System.IO.IOException] {
-                if ($attempt -eq $maxAttempts) { throw }
-                Start-Sleep -Milliseconds (50 * $attempt)
+    $maxAttempts = 8
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $tmp = "{0}.tmp.{1}.{2}" -f $DstPath, $PID, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
+            if ([System.IO.File]::Exists($DstPath)) {
+                [System.IO.File]::Replace($tmp, $DstPath, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($tmp, $DstPath)
             }
-        }
-    } finally {
-        if ([System.IO.File]::Exists($tmp)) {
-            try { [System.IO.File]::Delete($tmp) } catch {}
+            return
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ($attempt -eq $maxAttempts) { throw }
+            Start-Sleep -Milliseconds (50 * $attempt)
+        } finally {
+            if ([System.IO.File]::Exists($tmp)) {
+                try { [System.IO.File]::Delete($tmp) } catch {}
+            }
         }
     }
 }
@@ -367,31 +472,31 @@ function Invoke-DeployBrokerGuards {
     $managedTicks = [long]0
     $managedLastAliveTicks = [long]0
     $hasManaged = $false
-    if ([System.IO.File]::Exists($mgPath)) {
-        try {
-            $mg = Get-Content -LiteralPath $mgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $managedPid = [int](Get-JsonProp $mg 'pid' 0)
-            $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
-            $managedLastAliveTicks = [long](Get-JsonProp $mg 'last_alive_utc_ticks' 0)
-            if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
-        } catch {}
+    $mgRes = Read-JsonFileShared -Path $mgPath
+    $mgIoError = ($mgRes.Status -eq 'IoError')
+    if ($mgRes.Status -eq 'Ok') {
+        $mg = $mgRes.Value
+        $managedPid = [int](Get-JsonProp $mg 'pid' 0)
+        $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
+        $managedLastAliveTicks = [long](Get-JsonProp $mg 'last_alive_utc_ticks' 0)
+        if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
     }
 
     $lmePid = 0
     $lmeTicks = [long]0
     $hasLme = $false
-    if ([System.IO.File]::Exists($lmePath)) {
-        try {
-            $lmeTop = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lmePid = [int](Get-JsonProp $lmeTop 'pid' 0)
-            $lmeTicks = [long](Get-JsonProp $lmeTop 'start_time_utc_ticks' 0)
-            if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
-        } catch {}
+    $lmeRes = Read-JsonFileShared -Path $lmePath
+    if ($lmeRes.Status -eq 'Ok') {
+        $lmeTop = $lmeRes.Value
+        $lmePid = [int](Get-JsonProp $lmeTop 'pid' 0)
+        $lmeTicks = [long](Get-JsonProp $lmeTop 'start_time_utc_ticks' 0)
+        if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
     }
 
     $existingHa = $null
-    if ([System.IO.File]::Exists($haPath)) {
-        try { $existingHa = Get-Content -LiteralPath $haPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    $haRes = Read-JsonFileShared -Path $haPath
+    if ($haRes.Status -eq 'Ok') {
+        $existingHa = $haRes.Value
     }
 
     $nowUtc = [DateTime]::UtcNow
@@ -403,6 +508,7 @@ function Invoke-DeployBrokerGuards {
     if ($runningGame.Count -gt 0) {
         $alivePids = New-Object System.Collections.ArrayList
         $unmProc = $null
+        $didRecheck = $false
         foreach ($p in $runningGame) {
             $procId = [int]$p.Id
             $pTicks = [long][CpDeployNativeV1]::TryGetProcessCreationTicks($procId)
@@ -411,6 +517,35 @@ function Invoke-DeployBrokerGuards {
             }
             $isManagedMatch = ($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
                               ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)
+            if (-not $isManagedMatch -and -not $didRecheck) {
+                $didRecheck = $true
+                $mgRetryAttempts = if ($mgIoError) { 1 } else { 6 }
+                $mgRes2 = Read-JsonFileShared -Path $mgPath -MaxAttempts $mgRetryAttempts
+                $mgIoError = ($mgRes2.Status -eq 'IoError')
+                $managedPid = 0
+                $managedTicks = [long]0
+                $managedLastAliveTicks = [long]0
+                $hasManaged = $false
+                if ($mgRes2.Status -eq 'Ok') {
+                    $mg = $mgRes2.Value
+                    $managedPid = [int](Get-JsonProp $mg 'pid' 0)
+                    $managedTicks = [long](Get-JsonProp $mg 'start_time_utc_ticks' 0)
+                    $managedLastAliveTicks = [long](Get-JsonProp $mg 'last_alive_utc_ticks' 0)
+                    if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
+                }
+                $lmeRes2 = Read-JsonFileShared -Path $lmePath
+                $lmePid = 0
+                $lmeTicks = [long]0
+                $hasLme = $false
+                if ($lmeRes2.Status -eq 'Ok') {
+                    $lmeTop = $lmeRes2.Value
+                    $lmePid = [int](Get-JsonProp $lmeTop 'pid' 0)
+                    $lmeTicks = [long](Get-JsonProp $lmeTop 'start_time_utc_ticks' 0)
+                    if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
+                }
+                $isManagedMatch = ($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                                  ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)
+            }
             if ($isManagedMatch) {
                 if ([CpDeployLivenessV2]::CheckProcessLiveness($procId) -ne 'Dead') {
                     [void]$alivePids.Add($procId)
@@ -450,7 +585,8 @@ function Invoke-DeployBrokerGuards {
                 }
             }
             [void]$alivePids.Add($procId)
-            if ($null -eq $unmProc) {
+            # Persistent IoError on existing managed_game.json: fail closed (exit 21) without stamping human_activity.json
+            if ((-not $mgIoError) -and ($null -eq $unmProc)) {
                 $unmProc = @{ Id = $procId; Ticks = $pTicks }
             }
         }
@@ -490,11 +626,10 @@ function Invoke-DeployBrokerGuards {
 
         if (($savesExplicit -or ($GameProcessName -ieq 'Cyberpunk2077')) -and -not [string]::IsNullOrWhiteSpace($effSaves) -and [System.IO.Directory]::Exists($effSaves)) {
             $managedSettleTicks = [long]0
-            if ([System.IO.File]::Exists($lmePath)) {
-                try {
-                    $lme = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $managedSettleTicks = [Math]::Max([long](Get-JsonProp $lme 'exit_utc_ticks' 0), [long](Get-JsonProp $lme 'saves_settled_utc_ticks' 0))
-                } catch {}
+            $lmeSettleRes = Read-JsonFileShared -Path $lmePath
+            if ($lmeSettleRes.Status -eq 'Ok') {
+                $lme = $lmeSettleRes.Value
+                $managedSettleTicks = [Math]::Max([long](Get-JsonProp $lme 'exit_utc_ticks' 0), [long](Get-JsonProp $lme 'saves_settled_utc_ticks' 0))
             }
 
             $newestSaveTicks = [long]0
@@ -578,14 +713,12 @@ if ($Uninstall) {
     if ([System.IO.File]::Exists($markerPath)) {
         [void]$removeTargets.Add(@{ Kind = 'File'; Path = $markerPath })
     }
-    if ([System.IO.File]::Exists($legacyMarkerPath)) {
-        try {
-            $lm = Get-Content -LiteralPath $legacyMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lmMod = [string](Get-JsonProp $lm 'mod_folder_name' '')
-            if ($lmMod.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase)) {
-                [void]$removeTargets.Add(@{ Kind = 'File'; Path = $legacyMarkerPath })
-            }
-        } catch {}
+    $lmRes = Read-JsonFileShared -Path $legacyMarkerPath
+    if ($lmRes.Status -eq 'Ok') {
+        $lmMod = [string](Get-JsonProp $lmRes.Value 'mod_folder_name' '')
+        if ($lmMod.Equals($ModFolderName, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$removeTargets.Add(@{ Kind = 'File'; Path = $legacyMarkerPath })
+        }
     }
 
     if ($DryRun) {
@@ -871,9 +1004,10 @@ if ($allDestinationsValid) {
     }
 }
 
-if (-not $Force -and $allDestinationsValid -and [System.IO.File]::Exists($markerPath)) {
-    try {
-        $existingMarker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if (-not $Force -and $allDestinationsValid) {
+    $mkRes = Read-JsonFileShared -Path $markerPath
+    if ($mkRes.Status -eq 'Ok') {
+        $existingMarker = $mkRes.Value
         $prevHash = [string](Get-JsonProp $existingMarker 'content_sha256' '')
         $prevMod  = [string](Get-JsonProp $existingMarker 'mod_folder_name' '')
         $prevArch = [string](Get-JsonProp $existingMarker 'archive_prefix' '')
@@ -888,7 +1022,7 @@ if (-not $Force -and $allDestinationsValid -and [System.IO.File]::Exists($marker
             Write-Output "DEPLOY_SKIPPED content_sha256=$contentHash copies=0"
             exit 0
         }
-    } catch {}
+    }
 }
 
 if ($DryRun) {

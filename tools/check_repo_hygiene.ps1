@@ -32,10 +32,8 @@ $MaxPngBytes      = 2097152
 $DefaultMaxLines  = 500
 $DefaultMaxBytes  = 46080
 
-# Non-growing legacy ratchet table (exact baseline ceilings for cb2076/cb2078/cb2079)
+# Non-growing legacy ratchet table (exact baseline ceilings for cb2079)
 $LegacyRatchets = @{
-    'cb2076|tools/cet_dev_harness/scenarios.lua'                             = @{ MaxLines = 4745; MaxBytes = 236119 }
-    'cb2078|tools/cet_dev_harness/scenarios.lua'                             = @{ MaxLines = 2227; MaxBytes = 101328 }
     'cb2079|docs/architecture.md'                                            = @{ MaxLines = 232;  MaxBytes = 49452 }
     'cb2079|tools/cet_dev_harness/scenarios/aero_and_hero_probes.lua'        = @{ MaxLines = 740;  MaxBytes = 46069 }
     'cb2079|tools/cet_dev_harness/scenarios/audio_probes.lua'                = @{ MaxLines = 1747; MaxBytes = 102342 }

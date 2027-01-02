@@ -8,11 +8,56 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (-not ('CpGitlNativeV1' -as [type])) {
     $cpGitlNativeCs = @'
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Text;
+
+public sealed class CpForegroundUipiInfo {
+    public bool IsBlocked;
+    public IntPtr Hwnd;
+    public string WindowTitle;
+    public string ClassName;
+    public int Pid;
+    public string ProcessName;
+    public bool IsElevated;
+    public int IntegrityRid;
+    public bool CallerIsElevated;
+    public int CallerIntegrityRid;
+    public int Win32Error;
+    public string Error;
+}
+
+public sealed class CpForegroundRetryResult {
+    public bool Succeeded;
+    public int Attempts;
+    public int RetrySleeps;
+    public string Reason;
+    public CpForegroundUipiInfo UipiInfo;
+}
 
 public static class CpGitlNativeV1 {
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    public const int TokenElevation = 20;
+    public const int TokenIntegrityLevel = 25;
+    public const int ERROR_ACCESS_DENIED = 5;
+    public const int ERROR_INSUFFICIENT_BUFFER = 122;
+    public const int SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
+    public const int SECURITY_MANDATORY_HIGH_RID = 0x3000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SID_AND_ATTRIBUTES {
+        public IntPtr Sid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_MANDATORY_LABEL {
+        public SID_AND_ATTRIBUTES Label;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
@@ -67,6 +112,15 @@ public static class CpGitlNativeV1 {
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
@@ -104,6 +158,27 @@ public static class CpGitlNativeV1 {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentProcessId();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
 
     public static long TryGetProcessCreationTicks(int pid) {
         if (pid <= 0) return 0;
@@ -147,11 +222,224 @@ public static class CpGitlNativeV1 {
         return SendMessageTimeoutW(hWnd, WM_NULL, UIntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 150u, out res) != IntPtr.Zero;
     }
 
-    public static bool ForceForegroundWindow(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return false;
-        if (GetForegroundWindow() == hWnd) return true;
-        if (!IsWindowResponsive(hWnd)) return false;
+    private static bool TryQueryProcessPrivilege(IntPtr hProcess, out bool isElevated, out int integrityRid, out int win32Error) {
+        isElevated = false;
+        integrityRid = -1;
+        win32Error = 0;
+        if (hProcess == IntPtr.Zero) return false;
 
+        IntPtr hToken = IntPtr.Zero;
+        if (!OpenProcessToken(hProcess, TOKEN_QUERY, out hToken)) {
+            win32Error = Marshal.GetLastWin32Error();
+            return false;
+        }
+        try {
+            bool gotAny = false;
+            int firstErr = 0;
+
+            uint retLen = 0;
+            IntPtr elevBuf = Marshal.AllocHGlobal(4);
+            try {
+                if (GetTokenInformation(hToken, TokenElevation, elevBuf, 4u, out retLen)) {
+                    int elevVal = Marshal.ReadInt32(elevBuf);
+                    isElevated = (elevVal != 0);
+                    gotAny = true;
+                } else {
+                    firstErr = Marshal.GetLastWin32Error();
+                }
+            } finally {
+                Marshal.FreeHGlobal(elevBuf);
+            }
+
+            uint ilLen = 0;
+            GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0u, out ilLen);
+            int ilProbeErr = Marshal.GetLastWin32Error();
+            if (ilLen > 0) {
+                IntPtr ilBuf = Marshal.AllocHGlobal((int)ilLen);
+                try {
+                    uint ilRet = 0;
+                    if (GetTokenInformation(hToken, TokenIntegrityLevel, ilBuf, ilLen, out ilRet)) {
+                        TOKEN_MANDATORY_LABEL tml = (TOKEN_MANDATORY_LABEL)Marshal.PtrToStructure(ilBuf, typeof(TOKEN_MANDATORY_LABEL));
+                        if (tml.Label.Sid != IntPtr.Zero) {
+                            IntPtr countPtr = GetSidSubAuthorityCount(tml.Label.Sid);
+                            if (countPtr != IntPtr.Zero) {
+                                byte subCount = Marshal.ReadByte(countPtr);
+                                if (subCount > 0) {
+                                    IntPtr ridPtr = GetSidSubAuthority(tml.Label.Sid, (uint)(subCount - 1));
+                                    if (ridPtr != IntPtr.Zero) {
+                                        integrityRid = Marshal.ReadInt32(ridPtr);
+                                        gotAny = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (firstErr == 0) {
+                        firstErr = Marshal.GetLastWin32Error();
+                    }
+                } finally {
+                    Marshal.FreeHGlobal(ilBuf);
+                }
+            } else if (firstErr == 0 && ilProbeErr != 0 && ilProbeErr != ERROR_INSUFFICIENT_BUFFER) {
+                firstErr = ilProbeErr;
+            }
+
+            if (!gotAny) {
+                win32Error = firstErr;
+                return false;
+            }
+            return true;
+        } finally {
+            if (hToken != IntPtr.Zero) CloseHandle(hToken);
+        }
+    }
+
+    private static string TryGetProcessName(uint pid, IntPtr hProcess) {
+        if (hProcess != IntPtr.Zero) {
+            try {
+                StringBuilder sb = new StringBuilder(1024);
+                uint cap = (uint)sb.Capacity;
+                if (QueryFullProcessImageNameW(hProcess, 0u, sb, ref cap) && cap > 0) {
+                    string full = sb.ToString();
+                    string baseName = System.IO.Path.GetFileNameWithoutExtension(full);
+                    if (!string.IsNullOrEmpty(baseName)) return baseName;
+                }
+            } catch {}
+        }
+        if (pid > 0) {
+            try {
+                using (Process p = Process.GetProcessById((int)pid)) {
+                    if (!string.IsNullOrEmpty(p.ProcessName)) return p.ProcessName;
+                }
+            } catch {}
+        }
+        return "";
+    }
+
+    public static CpForegroundUipiInfo ClassifyForegroundUipi(
+        IntPtr hwnd,
+        string windowTitle,
+        string className,
+        int fgPid,
+        string processName,
+        int selfPid,
+        int ignorePid,
+        bool fgElevated,
+        int fgIntegrityRid,
+        bool callerElevated,
+        int callerIntegrityRid,
+        int win32Error) {
+        CpForegroundUipiInfo info = new CpForegroundUipiInfo {
+            IsBlocked = false,
+            Hwnd = hwnd,
+            WindowTitle = windowTitle ?? "",
+            ClassName = className ?? "",
+            Pid = fgPid,
+            ProcessName = processName ?? "",
+            IsElevated = fgElevated,
+            IntegrityRid = fgIntegrityRid,
+            CallerIsElevated = callerElevated,
+            CallerIntegrityRid = callerIntegrityRid,
+            Win32Error = win32Error,
+            Error = ""
+        };
+
+        if (hwnd == IntPtr.Zero) return info;
+        if (fgPid <= 0 || fgPid == selfPid || (ignorePid > 0 && fgPid == ignorePid)) return info;
+
+        if (win32Error == ERROR_ACCESS_DENIED && !callerElevated) {
+            info.IsBlocked = true;
+            info.IsElevated = true;
+            info.Error = string.Format(
+                "UIPI_FOREGROUND_BLOCKED: foreground process '{0}' (pid={1}) denied token/process query (Win32Error=5) while caller is non-elevated.",
+                info.ProcessName, info.Pid);
+            return info;
+        }
+
+        bool higherIl = (fgIntegrityRid >= 0 && callerIntegrityRid >= 0 && fgIntegrityRid > callerIntegrityRid);
+        bool elevatedAboveCaller = (fgElevated && !callerElevated);
+        if (higherIl || elevatedAboveCaller) {
+            string fgIlStr = fgIntegrityRid >= 0 ? ("0x" + fgIntegrityRid.ToString("X")) : "unknown";
+            string callerIlStr = callerIntegrityRid >= 0 ? ("0x" + callerIntegrityRid.ToString("X")) : "unknown";
+            info.IsBlocked = true;
+            info.Error = string.Format(
+                "UIPI_FOREGROUND_BLOCKED: foreground process '{0}' (pid={1}) is elevated above caller (fgElevated={2}, fgIL={3}, callerElevated={4}, callerIL={5}).",
+                info.ProcessName, info.Pid, info.IsElevated, fgIlStr, info.CallerIsElevated, callerIlStr);
+            return info;
+        }
+
+        return info;
+    }
+
+    public static CpForegroundUipiInfo InspectForegroundWindowUipi() {
+        return InspectForegroundWindowUipi(0);
+    }
+
+    public static CpForegroundUipiInfo InspectForegroundWindowUipi(int ignorePid) {
+        bool callerElevated = false;
+        int callerRid = -1;
+        int callerErr = 0;
+        TryQueryProcessPrivilege(GetCurrentProcess(), out callerElevated, out callerRid, out callerErr);
+
+        int selfPid = (int)GetCurrentProcessId();
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) {
+            return ClassifyForegroundUipi(IntPtr.Zero, "", "", 0, "", selfPid, ignorePid, false, -1, callerElevated, callerRid, 0);
+        }
+
+        StringBuilder titleSb = new StringBuilder(512);
+        GetWindowTextW(fg, titleSb, titleSb.Capacity);
+        string title = titleSb.ToString();
+
+        StringBuilder classSb = new StringBuilder(256);
+        GetClassNameW(fg, classSb, classSb.Capacity);
+        string cls = classSb.ToString();
+
+        uint fgPidU = 0;
+        GetWindowThreadProcessId(fg, out fgPidU);
+        int fgPid = (int)fgPidU;
+
+        if (fgPid <= 0) {
+            return ClassifyForegroundUipi(fg, title, cls, 0, "", selfPid, ignorePid, false, -1, callerElevated, callerRid, 0);
+        }
+
+        if (fgPid == selfPid) {
+            string selfName = TryGetProcessName(fgPidU, GetCurrentProcess());
+            return ClassifyForegroundUipi(fg, title, cls, fgPid, selfName, selfPid, ignorePid, callerElevated, callerRid, callerElevated, callerRid, 0);
+        }
+
+        bool fgElevated = false;
+        int fgRid = -1;
+        int win32Err = 0;
+        string procName = "";
+
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, fgPidU);
+        if (hProc == IntPtr.Zero) {
+            win32Err = Marshal.GetLastWin32Error();
+            procName = TryGetProcessName(fgPidU, IntPtr.Zero);
+        } else {
+            try {
+                procName = TryGetProcessName(fgPidU, hProc);
+                int tokErr = 0;
+                if (!TryQueryProcessPrivilege(hProc, out fgElevated, out fgRid, out tokErr)) {
+                    win32Err = tokErr;
+                }
+            } finally {
+                CloseHandle(hProc);
+            }
+        }
+
+        return ClassifyForegroundUipi(fg, title, cls, fgPid, procName, selfPid, ignorePid, fgElevated, fgRid, callerElevated, callerRid, win32Err);
+    }
+
+    public static CpForegroundUipiInfo InspectForegroundWindowUipiForWindow(IntPtr targetHwnd) {
+        uint targetPid = 0;
+        if (targetHwnd != IntPtr.Zero) {
+            GetWindowThreadProcessId(targetHwnd, out targetPid);
+        }
+        return InspectForegroundWindowUipi((int)targetPid);
+    }
+
+    public static bool TryActivateWindowOnce(IntPtr hWnd) {
         ShowWindowAsync(hWnd, IsIconic(hWnd) ? 9 : 5);
 
         uint curTid = GetCurrentThreadId();
@@ -186,10 +474,140 @@ public static class CpGitlNativeV1 {
         return (GetForegroundWindow() == hWnd);
     }
 
+    public static CpForegroundRetryResult ForceForegroundWindowWithCallbacks(
+        IntPtr hWnd,
+        int maxAttempts,
+        int retryDelayMs,
+        Func<IntPtr, bool> isValidWindow,
+        Func<IntPtr, bool> isForeground,
+        Func<IntPtr, bool> isResponsive,
+        Func<IntPtr, CpForegroundUipiInfo> inspectUipi,
+        Func<IntPtr, bool> tryActivateOnce,
+        Action<int> sleepMs) {
+        CpForegroundRetryResult res = new CpForegroundRetryResult {
+            Succeeded = false,
+            Attempts = 0,
+            RetrySleeps = 0,
+            Reason = "",
+            UipiInfo = null
+        };
+
+        if (hWnd == IntPtr.Zero) {
+            res.Reason = "zero_hwnd";
+            return res;
+        }
+        if (maxAttempts < 1) maxAttempts = 1;
+        if (retryDelayMs < 0) retryDelayMs = 0;
+
+        if (!isValidWindow(hWnd)) {
+            res.Reason = "invalid_hwnd";
+            return res;
+        }
+        if (isForeground(hWnd)) {
+            res.Succeeded = true;
+            res.Reason = "already_foreground";
+            return res;
+        }
+        if (!isResponsive(hWnd)) {
+            res.Reason = "unresponsive";
+            return res;
+        }
+
+        CpForegroundUipiInfo uipi = inspectUipi(hWnd);
+        res.UipiInfo = uipi;
+        if (uipi != null && uipi.IsBlocked) {
+            res.Reason = "uipi_blocked";
+            return res;
+        }
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (attempt > 1) {
+                if (!isValidWindow(hWnd)) {
+                    res.Reason = "invalid_hwnd";
+                    return res;
+                }
+                if (isForeground(hWnd)) {
+                    res.Succeeded = true;
+                    res.Reason = "activated";
+                    return res;
+                }
+                if (!isResponsive(hWnd)) {
+                    res.Reason = "unresponsive";
+                    return res;
+                }
+                uipi = inspectUipi(hWnd);
+                res.UipiInfo = uipi;
+                if (uipi != null && uipi.IsBlocked) {
+                    res.Reason = "uipi_blocked";
+                    return res;
+                }
+
+                if (retryDelayMs > 0) {
+                    sleepMs(retryDelayMs);
+                }
+                res.RetrySleeps++;
+
+                if (!isValidWindow(hWnd)) {
+                    res.Reason = "invalid_hwnd";
+                    return res;
+                }
+                if (isForeground(hWnd)) {
+                    res.Succeeded = true;
+                    res.Reason = "activated";
+                    return res;
+                }
+                if (!isResponsive(hWnd)) {
+                    res.Reason = "unresponsive";
+                    return res;
+                }
+                uipi = inspectUipi(hWnd);
+                res.UipiInfo = uipi;
+                if (uipi != null && uipi.IsBlocked) {
+                    res.Reason = "uipi_blocked";
+                    return res;
+                }
+            }
+
+            res.Attempts++;
+            if (tryActivateOnce(hWnd) || isForeground(hWnd)) {
+                res.Succeeded = true;
+                res.Reason = "activated";
+                return res;
+            }
+        }
+
+        res.Reason = "retries_exhausted";
+        return res;
+    }
+
+    public static CpForegroundRetryResult ForceForegroundWindowDetailed(IntPtr hWnd, int maxAttempts, int retryDelayMs) {
+        return ForceForegroundWindowWithCallbacks(
+            hWnd,
+            maxAttempts,
+            retryDelayMs,
+            IsWindow,
+            delegate(IntPtr w) { return GetForegroundWindow() == w; },
+            IsWindowResponsive,
+            InspectForegroundWindowUipiForWindow,
+            TryActivateWindowOnce,
+            System.Threading.Thread.Sleep);
+    }
+
+    public static bool ForceForegroundWindow(IntPtr hWnd, int maxAttempts, int retryDelayMs) {
+        if (hWnd == IntPtr.Zero) return false;
+        return ForceForegroundWindowDetailed(hWnd, maxAttempts, retryDelayMs).Succeeded;
+    }
+
+    public static bool ForceForegroundWindow(IntPtr hWnd) {
+        return ForceForegroundWindow(hWnd, 3, 400);
+    }
+
     public static bool SendKeyPulse(IntPtr hWnd, ushort vk, ushort scan, bool isExtended, bool tryActivate) {
         if (hWnd == IntPtr.Zero) return false;
         if (tryActivate) {
-            ForceForegroundWindow(hWnd);
+            if (!ForceForegroundWindow(hWnd)) {
+                return false;
+            }
         }
         if (GetForegroundWindow() != hWnd) {
             return false;
@@ -462,6 +880,110 @@ function Remove-CpFileWithRetry {
     try { if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Delete($Path) } } catch {}
 }
 
+function Read-CpJsonShared {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaxAttempts = 6,
+        [int]$BaseDelayMs = 15
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return [pscustomobject]@{ Status = 'Missing'; Value = $null; Error = '' }
+    }
+    if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+    if ($BaseDelayMs -lt 0) { $BaseDelayMs = 0 }
+
+    $existedOnEntry = [System.IO.File]::Exists($Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $lastStatus = 'IoError'
+    $lastErr = ''
+    $parseFailures = 0
+    $missingFailures = 0
+    $maxTransientSubAttempts = [Math]::Min(3, $MaxAttempts)
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $raw = $null
+        $readOk = $false
+        $fs = $null
+        $sr = $null
+        try {
+            $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+            $raw = $sr.ReadToEnd()
+            $readOk = $true
+        } catch {
+            $ex = $_.Exception
+            while ($null -ne $ex.InnerException -and (($ex -is [System.Management.Automation.MethodInvocationException]) -or ($ex -is [System.Reflection.TargetInvocationException]))) {
+                $ex = $ex.InnerException
+            }
+            $lastErr = $ex.Message
+            if (($ex -is [System.IO.FileNotFoundException]) -or ($ex -is [System.IO.DirectoryNotFoundException])) {
+                $lastStatus = 'Missing'
+                $missingFailures++
+                if ((-not $existedOnEntry) -or ($missingFailures -ge $maxTransientSubAttempts) -or ($attempt -eq $MaxAttempts)) {
+                    return [pscustomobject]@{ Status = 'Missing'; Value = $null; Error = $lastErr }
+                }
+            } elseif (($ex -is [System.IO.IOException]) -or ($ex -is [System.UnauthorizedAccessException])) {
+                $lastStatus = 'IoError'
+                if ($attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'IoError'; Value = $null; Error = $lastErr }
+                }
+            } else {
+                $lastStatus = 'IoError'
+                if ($attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'IoError'; Value = $null; Error = $lastErr }
+                }
+            }
+        } finally {
+            if ($null -ne $sr) {
+                try { $sr.Dispose() } catch {}
+            }
+            if ($null -ne $fs) {
+                try { $fs.Dispose() } catch {}
+            }
+        }
+
+        if ($readOk) {
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                $parseFailures++
+                $lastStatus = 'ParseError'
+                $lastErr = 'Empty JSON content'
+                if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                    return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                }
+            } else {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $raw
+                    if ($null -eq $parsed) {
+                        $parseFailures++
+                        $lastStatus = 'ParseError'
+                        $lastErr = 'JSON parsed to null'
+                        if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                            return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                        }
+                    } else {
+                        return [pscustomobject]@{ Status = 'Ok'; Value = $parsed; Error = '' }
+                    }
+                } catch {
+                    $parseFailures++
+                    $lastStatus = 'ParseError'
+                    $lastErr = $_.Exception.Message
+                    if ($parseFailures -ge $maxTransientSubAttempts -or $attempt -eq $MaxAttempts) {
+                        return [pscustomobject]@{ Status = 'ParseError'; Value = $null; Error = $lastErr }
+                    }
+                }
+            }
+        }
+
+        if ($attempt -lt $MaxAttempts -and $BaseDelayMs -gt 0) {
+            $delayCap = [Math]::Max(35, $BaseDelayMs)
+            $sleepMs = [Math]::Min($delayCap, $BaseDelayMs + (5 * ($attempt - 1)))
+            Start-Sleep -Milliseconds $sleepMs
+        }
+    }
+
+    return [pscustomobject]@{ Status = $lastStatus; Value = $null; Error = $lastErr }
+}
+
 function Write-CpJsonAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -495,7 +1017,9 @@ function Write-CpJsonAtomic {
             if ([System.IO.File]::Exists($tmpPath)) {
                 try { [System.IO.File]::Delete($tmpPath) } catch {}
             }
-            Start-Sleep -Milliseconds (120 * $attempt)
+            if ($attempt -lt 8) {
+                Start-Sleep -Milliseconds (120 * $attempt)
+            }
         }
     }
     throw ("Write-CpJsonAtomic failed for '{0}': {1}" -f $Path, $lastErr.Exception.Message)
@@ -543,12 +1067,12 @@ function Update-CpManagedGameHeartbeat {
         [string]$ExePath = '',
         [string]$RunId = ''
     )
-    if (([string]::IsNullOrWhiteSpace($ExePath) -or [string]::IsNullOrWhiteSpace($RunId)) -and [System.IO.File]::Exists($RecordPath)) {
-        try {
-            $existing = Get-Content -LiteralPath $RecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ([string]::IsNullOrWhiteSpace($ExePath)) { $ExePath = [string](Get-CpJsonProp $existing 'exe_path' '') }
-            if ([string]::IsNullOrWhiteSpace($RunId))   { $RunId   = [string](Get-CpJsonProp $existing 'run_id' '') }
-        } catch {}
+    if ([string]::IsNullOrWhiteSpace($ExePath) -or [string]::IsNullOrWhiteSpace($RunId)) {
+        $exRes = Read-CpJsonShared -Path $RecordPath
+        if ($exRes.Status -eq 'Ok') {
+            if ([string]::IsNullOrWhiteSpace($ExePath)) { $ExePath = [string](Get-CpJsonProp $exRes.Value 'exe_path' '') }
+            if ([string]::IsNullOrWhiteSpace($RunId))   { $RunId   = [string](Get-CpJsonProp $exRes.Value 'run_id' '') }
+        }
     }
     Write-CpManagedGameRecord -RecordPath $RecordPath -GamePid $GamePid -StartFileTimeTicks $StartFileTimeTicks -ExePath $ExePath -RunId $RunId
 }
@@ -566,17 +1090,16 @@ function Test-CpManagedGameOwnership {
         [Parameter(Mandatory = $true)][int64]$TargetStartUtcTicks,
         [Parameter(Mandatory = $true)][string]$RecordPath
     )
-    if ([string]::IsNullOrWhiteSpace($RecordPath) -or -not [System.IO.File]::Exists($RecordPath)) {
+    if ([string]::IsNullOrWhiteSpace($RecordPath)) {
         return $false
     }
-    try {
-        $obj = Get-Content -LiteralPath $RecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $recPid = [int](Get-CpJsonProp $obj 'pid' -1)
-        $recTicks = [int64](Get-CpJsonProp $obj 'start_time_utc_ticks' -1)
-        return ($recPid -eq $TargetPid) -and ($recTicks -eq $TargetStartUtcTicks)
-    } catch {
+    $res = Read-CpJsonShared -Path $RecordPath
+    if ($res.Status -ne 'Ok') {
         return $false
     }
+    $recPid = [int](Get-CpJsonProp $res.Value 'pid' -1)
+    $recTicks = [int64](Get-CpJsonProp $res.Value 'start_time_utc_ticks' -1)
+    return ($recPid -eq $TargetPid) -and ($recTicks -eq $TargetStartUtcTicks)
 }
 
 function Stop-CpManagedCyberpunkProcess {
@@ -625,7 +1148,9 @@ function Stop-CpManagedCyberpunkProcess {
         $nowTicks = [int64][DateTime]::UtcNow.Ticks
         try {
             Write-CpLastManagedExit -RecordPath $effLmePath -GamePid $ExpectedPid -StartFileTimeTicks $ExpectedFileTimeTicks -RunId $RunId -ExitUtcTicks $nowTicks -SavesSettledUtcTicks $nowTicks
-        } catch {}
+        } catch {
+            Write-Warning ("Stop-CpManagedCyberpunkProcess: Write-CpLastManagedExit failed for '{0}': {1}" -f $effLmePath, $_.Exception.Message)
+        }
     }
     Remove-CpManagedGameRecord -RecordPath $RecordPath
     return $true
@@ -642,8 +1167,9 @@ function Write-CpLastManagedExit {
     )
     if ([string]::IsNullOrWhiteSpace($RecordPath)) { return }
     $existing = $null
-    if ([System.IO.File]::Exists($RecordPath)) {
-        try { $existing = Get-Content -LiteralPath $RecordPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    $exRes = Read-CpJsonShared -Path $RecordPath
+    if ($exRes.Status -eq 'Ok') {
+        $existing = $exRes.Value
     }
     $nowTicks = [int64][DateTime]::UtcNow.Ticks
     if ($GamePid -le 0 -and $null -ne $existing) { $GamePid = [int](Get-CpJsonProp $existing 'pid' 0) }
@@ -684,27 +1210,25 @@ function Write-CpHumanActivityIfUnmanaged {
     $managedPid = 0
     $managedTicks = [int64]0
     $hasManaged = $false
-    if ([System.IO.File]::Exists($mgPath)) {
-        try {
-            $mg = Get-Content -LiteralPath $mgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $managedPid = [int](Get-CpJsonProp $mg 'pid' 0)
-            $managedTicks = [int64](Get-CpJsonProp $mg 'start_time_utc_ticks' 0)
-            if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
-        } catch {}
+    $mgRes = Read-CpJsonShared -Path $mgPath
+    $mgIoError = ($mgRes.Status -eq 'IoError')
+    if ($mgRes.Status -eq 'Ok') {
+        $managedPid = [int](Get-CpJsonProp $mgRes.Value 'pid' 0)
+        $managedTicks = [int64](Get-CpJsonProp $mgRes.Value 'start_time_utc_ticks' 0)
+        if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
     }
 
     $lmePid = 0
     $lmeTicks = [int64]0
     $hasLme = $false
-    if ([System.IO.File]::Exists($lmePath)) {
-        try {
-            $lme = Get-Content -LiteralPath $lmePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lmePid = [int](Get-CpJsonProp $lme 'pid' 0)
-            $lmeTicks = [int64](Get-CpJsonProp $lme 'start_time_utc_ticks' 0)
-            if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
-        } catch {}
+    $lmeRes = Read-CpJsonShared -Path $lmePath
+    if ($lmeRes.Status -eq 'Ok') {
+        $lmePid = [int](Get-CpJsonProp $lmeRes.Value 'pid' 0)
+        $lmeTicks = [int64](Get-CpJsonProp $lmeRes.Value 'start_time_utc_ticks' 0)
+        if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
     }
 
+    $didRecheck = $false
     $unmProc = $null
     foreach ($p in $running) {
         $procId = [int]$p.Id
@@ -715,6 +1239,34 @@ function Write-CpHumanActivityIfUnmanaged {
         if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
             ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
             continue
+        }
+        # Fresh re-check on initial miss to guard startup/teardown swap window
+        if (-not $didRecheck) {
+            $didRecheck = $true
+            $mgRetryAttempts = if ($mgIoError) { 1 } else { 6 }
+            $mgRes2 = Read-CpJsonShared -Path $mgPath -MaxAttempts $mgRetryAttempts
+            $mgIoError = ($mgRes2.Status -eq 'IoError')
+            $managedPid = 0
+            $managedTicks = [int64]0
+            $hasManaged = $false
+            if ($mgRes2.Status -eq 'Ok') {
+                $managedPid = [int](Get-CpJsonProp $mgRes2.Value 'pid' 0)
+                $managedTicks = [int64](Get-CpJsonProp $mgRes2.Value 'start_time_utc_ticks' 0)
+                if ($managedPid -gt 0 -and $managedTicks -gt 0) { $hasManaged = $true }
+            }
+            $lmeRes2 = Read-CpJsonShared -Path $lmePath
+            $lmePid = 0
+            $lmeTicks = [int64]0
+            $hasLme = $false
+            if ($lmeRes2.Status -eq 'Ok') {
+                $lmePid = [int](Get-CpJsonProp $lmeRes2.Value 'pid' 0)
+                $lmeTicks = [int64](Get-CpJsonProp $lmeRes2.Value 'start_time_utc_ticks' 0)
+                if ($lmePid -gt 0 -and $lmeTicks -gt 0) { $hasLme = $true }
+            }
+            if (($hasManaged -and $procId -eq $managedPid -and $pTicks -eq $managedTicks) -or
+                ($hasLme -and $procId -eq $lmePid -and $pTicks -eq $lmeTicks)) {
+                continue
+            }
         }
         if ($pTicks -le 0) {
             if (($hasManaged -and $procId -eq $managedPid) -or ($hasLme -and $procId -eq $lmePid)) {
@@ -748,6 +1300,10 @@ function Write-CpHumanActivityIfUnmanaged {
                 if ($null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { continue }
             }
         }
+        # Persistent IoError on existing managed_game.json: ownership cannot be disproven; never stamp human_activity.json
+        if ($mgIoError) {
+            return $false
+        }
         $unmProc = @{ Id = $procId; Ticks = $pTicks }
         break
     }
@@ -757,11 +1313,9 @@ function Write-CpHumanActivityIfUnmanaged {
     $nowTicks = [int64]$nowUtc.Ticks
     $cooldownTicks = [int64]([Math]::Max(0, $CooldownSeconds)) * 10000000L
     $prevUntil = [int64]0
-    if ([System.IO.File]::Exists($haPath)) {
-        try {
-            $existingHa = Get-Content -LiteralPath $haPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $prevUntil = [int64](Get-CpJsonProp $existingHa 'cooldown_until_utc_ticks' 0)
-        } catch {}
+    $haRes = Read-CpJsonShared -Path $haPath
+    if ($haRes.Status -eq 'Ok') {
+        $prevUntil = [int64](Get-CpJsonProp $haRes.Value 'cooldown_until_utc_ticks' 0)
     }
     $actObj = [ordered]@{
         schemaVersion                   = 1
@@ -796,11 +1350,209 @@ function Test-CpProcessHangState {
     return [ordered]@{ IsHung = $false; Reason = '' }
 }
 
+function ConvertTo-CpIntPtr {
+    param([object]$Value)
+    if ($null -eq $Value) { return [IntPtr]::Zero }
+    if ($Value -is [IntPtr]) { return $Value }
+    $n = [int64]$Value
+    if ([IntPtr]::Size -eq 8) {
+        return (New-Object System.IntPtr ($n))
+    }
+    return (New-Object System.IntPtr ([int]$n))
+}
+
+function ConvertTo-CpForegroundUipiInfo {
+    param(
+        [object]$InputObject,
+        [int]$IgnorePid = 0
+    )
+    if ($null -eq $InputObject) {
+        return [CpGitlNativeV1]::ClassifyForegroundUipi([IntPtr]::Zero, '', '', 0, '', $PID, $IgnorePid, $false, -1, $false, -1, 0)
+    }
+    if ($InputObject -is [CpForegroundUipiInfo]) {
+        if ($IgnorePid -le 0 -or $InputObject.Pid -ne $IgnorePid) {
+            return $InputObject
+        }
+        return [CpGitlNativeV1]::ClassifyForegroundUipi(
+            $InputObject.Hwnd,
+            [string]$InputObject.WindowTitle,
+            [string]$InputObject.ClassName,
+            [int]$InputObject.Pid,
+            [string]$InputObject.ProcessName,
+            $PID,
+            $IgnorePid,
+            [bool]$InputObject.IsElevated,
+            [int]$InputObject.IntegrityRid,
+            [bool]$InputObject.CallerIsElevated,
+            [int]$InputObject.CallerIntegrityRid,
+            [int]$InputObject.Win32Error)
+    }
+
+    $hwndVal    = ConvertTo-CpIntPtr (Get-CpJsonProp $InputObject 'Hwnd' ([IntPtr]::Zero))
+    $titleVal   = [string](Get-CpJsonProp $InputObject 'WindowTitle' '')
+    $clsVal     = [string](Get-CpJsonProp $InputObject 'ClassName' '')
+    $fgPidVal   = [int](Get-CpJsonProp $InputObject 'Pid' 0)
+    $procVal    = [string](Get-CpJsonProp $InputObject 'ProcessName' '')
+    $selfPidVal = [int](Get-CpJsonProp $InputObject 'SelfPid' $PID)
+    $fgElevVal  = [bool](Get-CpJsonProp $InputObject 'IsElevated' $false)
+    $fgRidVal   = [int](Get-CpJsonProp $InputObject 'IntegrityRid' -1)
+    $cElevVal   = [bool](Get-CpJsonProp $InputObject 'CallerIsElevated' $false)
+    $cRidVal    = [int](Get-CpJsonProp $InputObject 'CallerIntegrityRid' -1)
+    $errVal     = [int](Get-CpJsonProp $InputObject 'Win32Error' 0)
+
+    return [CpGitlNativeV1]::ClassifyForegroundUipi(
+        $hwndVal, $titleVal, $clsVal, $fgPidVal, $procVal,
+        $selfPidVal, $IgnorePid, $fgElevVal, $fgRidVal, $cElevVal, $cRidVal, $errVal)
+}
+
+function ConvertFrom-CpForegroundUipiInfo {
+    param([CpForegroundUipiInfo]$Info)
+    if ($null -eq $Info) { return $null }
+    return [pscustomobject]@{
+        IsBlocked          = [bool]$Info.IsBlocked
+        Hwnd               = $Info.Hwnd
+        WindowTitle        = [string]$Info.WindowTitle
+        ClassName          = [string]$Info.ClassName
+        Pid                = [int]$Info.Pid
+        ProcessName        = [string]$Info.ProcessName
+        IsElevated         = [bool]$Info.IsElevated
+        IntegrityRid       = [int]$Info.IntegrityRid
+        CallerIsElevated   = [bool]$Info.CallerIsElevated
+        CallerIntegrityRid = [int]$Info.CallerIntegrityRid
+        Win32Error         = [int]$Info.Win32Error
+        Error              = [string]$Info.Error
+    }
+}
+
+function Get-CpForegroundWindowInfo {
+    param(
+        [int]$IgnorePid = 0
+    )
+    $raw = [CpGitlNativeV1]::InspectForegroundWindowUipi($IgnorePid)
+    return (ConvertFrom-CpForegroundUipiInfo -Info $raw)
+}
+
+function Test-CpForegroundUipiBlocked {
+    param(
+        [int]$IgnorePid = 0,
+        [int]$ConfirmRetryMs = 0,
+        [scriptblock]$ProbeScript = $null,
+        [scriptblock]$SleepScript = $null
+    )
+    $runProbe = {
+        if ($null -ne $ProbeScript) {
+            $rawSnap = & $ProbeScript
+            $classified = ConvertTo-CpForegroundUipiInfo -InputObject $rawSnap -IgnorePid $IgnorePid
+            return (ConvertFrom-CpForegroundUipiInfo -Info $classified)
+        }
+        return (Get-CpForegroundWindowInfo -IgnorePid $IgnorePid)
+    }
+
+    $first = & $runProbe
+    if (-not [bool]$first.IsBlocked) {
+        return $first
+    }
+    if ($ConfirmRetryMs -gt 0) {
+        if ($null -ne $SleepScript) {
+            & $SleepScript $ConfirmRetryMs
+        } else {
+            Start-Sleep -Milliseconds $ConfirmRetryMs
+        }
+        return (& $runProbe)
+    }
+    return $first
+}
+
 function Invoke-CpForceForegroundWindow {
-    param([IntPtr]$Hwnd)
-    if ($Hwnd -eq [IntPtr]::Zero) { return $false }
-    $null = [CpGitlNativeV1]::SetProcessDPIAware()
-    return [CpGitlNativeV1]::ForceForegroundWindow($Hwnd)
+    param(
+        [IntPtr]$Hwnd,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelayMs = 400,
+        [scriptblock]$IsValidWindowScript = $null,
+        [scriptblock]$IsForegroundScript = $null,
+        [scriptblock]$IsResponsiveScript = $null,
+        [scriptblock]$UipiProbeScript = $null,
+        [scriptblock]$TryActivateScript = $null,
+        [scriptblock]$SleepScript = $null,
+        [switch]$Detailed
+    )
+    $hasCallbacks = ($null -ne $IsValidWindowScript) -or ($null -ne $IsForegroundScript) -or ($null -ne $IsResponsiveScript) -or ($null -ne $UipiProbeScript) -or ($null -ne $TryActivateScript) -or ($null -ne $SleepScript)
+    if (-not $hasCallbacks) {
+        if ($Hwnd -eq [IntPtr]::Zero) {
+            if ($Detailed) {
+                return [pscustomobject]@{
+                    Succeeded   = $false
+                    Attempts    = 0
+                    RetrySleeps = 0
+                    Reason      = 'zero_hwnd'
+                    UipiInfo    = $null
+                }
+            }
+            return $false
+        }
+        $null = [CpGitlNativeV1]::SetProcessDPIAware()
+        if (-not $Detailed) {
+            return [CpGitlNativeV1]::ForceForegroundWindow($Hwnd, $MaxAttempts, $RetryDelayMs)
+        }
+        $resNative = [CpGitlNativeV1]::ForceForegroundWindowDetailed($Hwnd, $MaxAttempts, $RetryDelayMs)
+        return [pscustomobject]@{
+            Succeeded   = [bool]$resNative.Succeeded
+            Attempts    = [int]$resNative.Attempts
+            RetrySleeps = [int]$resNative.RetrySleeps
+            Reason      = [string]$resNative.Reason
+            UipiInfo    = (ConvertFrom-CpForegroundUipiInfo -Info $resNative.UipiInfo)
+        }
+    }
+
+    $fnValid = if ($null -ne $IsValidWindowScript) {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [bool](& $IsValidWindowScript $w) }
+    } else {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [CpGitlNativeV1]::IsWindow($w) }
+    }
+    $fnFg = if ($null -ne $IsForegroundScript) {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [bool](& $IsForegroundScript $w) }
+    } else {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) ([CpGitlNativeV1]::GetForegroundWindow() -eq $w) }
+    }
+    $fnResp = if ($null -ne $IsResponsiveScript) {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [bool](& $IsResponsiveScript $w) }
+    } else {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [CpGitlNativeV1]::IsWindowResponsive($w) }
+    }
+    $fnUipi = if ($null -ne $UipiProbeScript) {
+        [Func[IntPtr, CpForegroundUipiInfo]]{
+            param([IntPtr]$w)
+            $rawU = & $UipiProbeScript $w
+            return (ConvertTo-CpForegroundUipiInfo -InputObject $rawU -IgnorePid 0)
+        }
+    } else {
+        [Func[IntPtr, CpForegroundUipiInfo]]{
+            param([IntPtr]$w)
+            return [CpGitlNativeV1]::InspectForegroundWindowUipiForWindow($w)
+        }
+    }
+    $fnAct = if ($null -ne $TryActivateScript) {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [bool](& $TryActivateScript $w) }
+    } else {
+        [Func[IntPtr, bool]]{ param([IntPtr]$w) [CpGitlNativeV1]::TryActivateWindowOnce($w) }
+    }
+    $fnSleep = if ($null -ne $SleepScript) {
+        [Action[int]]{ param([int]$ms) & $SleepScript $ms }
+    } else {
+        [Action[int]]{ param([int]$ms) [System.Threading.Thread]::Sleep($ms) }
+    }
+
+    $res = [CpGitlNativeV1]::ForceForegroundWindowWithCallbacks($Hwnd, $MaxAttempts, $RetryDelayMs, $fnValid, $fnFg, $fnResp, $fnUipi, $fnAct, $fnSleep)
+    if ($Detailed) {
+        return [pscustomobject]@{
+            Succeeded   = [bool]$res.Succeeded
+            Attempts    = [int]$res.Attempts
+            RetrySleeps = [int]$res.RetrySleeps
+            Reason      = [string]$res.Reason
+            UipiInfo    = (ConvertFrom-CpForegroundUipiInfo -Info $res.UipiInfo)
+        }
+    }
+    return [bool]$res.Succeeded
 }
 
 function Send-CpSpacePulse {
@@ -833,6 +1585,233 @@ function Capture-CpGameWindowPng {
     )
     if ($Hwnd -eq [IntPtr]::Zero) { return $false }
     return [CpGitlNativeV1]::CaptureWindowPng($Hwnd, $OutPath, $MaxAttempts, $SleepMs)
+}
+
+$script:CpAutoSkipSpaceDefaultState = @{
+    LastSpacePulseUtc  = [DateTime]::MinValue
+    SimStalledSinceUtc = [DateTime]::MinValue
+}
+
+function Invoke-CpAutoSkipSpaceIfNeeded {
+    param(
+        [string]$ReadyPath = '',
+        [string]$ModDir = '',
+        [IntPtr]$Hwnd = [IntPtr]::Zero,
+        [int]$TargetPid = 0,
+        [string]$GameProcessName = 'Cyberpunk2077',
+        [bool]$AllowLoadingSkipPulse = $false,
+        [DateTime]$BootStartUtc = [DateTime]::MinValue,
+        [bool]$TryActivate = $true,
+        [double]$ThrottleSeconds = 1.5,
+        [double]$SimStallSeconds = 3.0,
+        [double]$BootFallbackSeconds = 8.0,
+        [DateTime]$NowUtc = [DateTime]::MinValue,
+        [System.Collections.IDictionary]$State = $null,
+        [scriptblock]$SendPulseScript = $null,
+        [scriptblock]$ResolveHwndScript = $null
+    )
+    $effNowUtc = if ($NowUtc -eq [DateTime]::MinValue) {
+        [DateTime]::UtcNow
+    } elseif ($NowUtc.Kind -eq [DateTimeKind]::Local) {
+        $NowUtc.ToUniversalTime()
+    } else {
+        $NowUtc
+    }
+
+    $effBootUtc = if ($BootStartUtc -eq [DateTime]::MinValue) {
+        [DateTime]::MinValue
+    } elseif ($BootStartUtc.Kind -eq [DateTimeKind]::Local) {
+        $BootStartUtc.ToUniversalTime()
+    } else {
+        $BootStartUtc
+    }
+
+    $effThrottleSec = [Math]::Max(0.0, $ThrottleSeconds)
+    $effSimStallSec = [Math]::Max(0.0, $SimStallSeconds)
+    $effBootFallbackSec = [Math]::Max(0.0, $BootFallbackSeconds)
+
+    if ($null -eq $State) {
+        if ($null -eq $script:CpAutoSkipSpaceDefaultState) {
+            $script:CpAutoSkipSpaceDefaultState = @{
+                LastSpacePulseUtc  = [DateTime]::MinValue
+                SimStalledSinceUtc = [DateTime]::MinValue
+            }
+        }
+        $effState = $script:CpAutoSkipSpaceDefaultState
+    } else {
+        $effState = $State
+        if (-not $effState.Contains('LastSpacePulseUtc') -or $null -eq $effState['LastSpacePulseUtc']) {
+            $effState['LastSpacePulseUtc'] = [DateTime]::MinValue
+        }
+        if (-not $effState.Contains('SimStalledSinceUtc') -or $null -eq $effState['SimStalledSinceUtc']) {
+            $effState['SimStalledSinceUtc'] = [DateTime]::MinValue
+        }
+    }
+
+    $effReadyPath = $ReadyPath
+    if ([string]::IsNullOrWhiteSpace($effReadyPath) -and (-not [string]::IsNullOrWhiteSpace($ModDir))) {
+        $effReadyPath = Join-Path $ModDir 'gitl_ready.json'
+    }
+
+    $readStatus = 'Missing'
+    $readyObj = $null
+    if (-not [string]::IsNullOrWhiteSpace($effReadyPath)) {
+        $readRes = Read-CpJsonShared -Path $effReadyPath
+        $readStatus = [string]$readRes.Status
+        $readyObj = $readRes.Value
+    }
+
+    $needsSpace = $false
+    $triggerReason = ''
+
+    if ($readStatus -eq 'Ok') {
+        $simAdvancing = [bool](Get-CpJsonProp $readyObj 'simAdvancing' $false)
+        $onMainMenu   = [bool](Get-CpJsonProp $readyObj 'onMainMenu' $false)
+
+        # Gate strictly on (!simAdvancing && !onMainMenu); NEVER gate on inMenu
+        # (Patch 2.51 reports UI_System.IsInMenu == true on save-load briefing screens).
+        if ($simAdvancing) {
+            $effState['SimStalledSinceUtc'] = [DateTime]::MinValue
+            return [pscustomobject]@{
+                NeedsSpace = $false
+                Attempted  = $false
+                Sent       = $false
+                Reason     = 'sim_advancing'
+            }
+        }
+        if ($onMainMenu) {
+            $effState['SimStalledSinceUtc'] = [DateTime]::MinValue
+            return [pscustomobject]@{
+                NeedsSpace = $false
+                Attempted  = $false
+                Sent       = $false
+                Reason     = 'on_main_menu'
+            }
+        }
+
+        $inEngagement     = [bool](Get-CpJsonProp $readyObj 'inEngagement' $false)
+        $inInitUser       = [bool](Get-CpJsonProp $readyObj 'inInitUser' $false)
+        $loadingSkipReady = [bool](Get-CpJsonProp $readyObj 'loadingSkipReady' $false)
+        $inInitialLoading = [bool](Get-CpJsonProp $readyObj 'inInitialLoading' $false)
+        $isPreGame        = [bool](Get-CpJsonProp $readyObj 'isPreGame' $false)
+
+        $simStalled = $false
+        if (-not $isPreGame) {
+            $stalledSince = [DateTime]$effState['SimStalledSinceUtc']
+            if ($stalledSince -eq [DateTime]::MinValue) {
+                $effState['SimStalledSinceUtc'] = $effNowUtc
+            } elseif (($effNowUtc - $stalledSince).TotalSeconds -ge $effSimStallSec) {
+                $simStalled = $true
+            }
+        } else {
+            $effState['SimStalledSinceUtc'] = [DateTime]::MinValue
+        }
+
+        if ($inEngagement) {
+            $needsSpace = $true
+            $triggerReason = 'in_engagement'
+        } elseif ($inInitUser) {
+            $needsSpace = $true
+            $triggerReason = 'in_init_user'
+        } elseif ($loadingSkipReady) {
+            $needsSpace = $true
+            $triggerReason = 'loading_skip_ready'
+        } elseif ($inInitialLoading) {
+            $needsSpace = $true
+            $triggerReason = 'in_initial_loading'
+        } elseif ($AllowLoadingSkipPulse -and (-not $isPreGame)) {
+            $needsSpace = $true
+            $triggerReason = 'allow_loading_skip_post_pregame'
+        } elseif ($simStalled) {
+            $needsSpace = $true
+            $triggerReason = 'sim_stalled'
+        } elseif ($AllowLoadingSkipPulse -and $isPreGame -and ($effBootUtc -ne [DateTime]::MinValue) -and (($effNowUtc - $effBootUtc).TotalSeconds -ge $effBootFallbackSec)) {
+            $needsSpace = $true
+            $triggerReason = 'boot_fallback_pregame'
+        }
+
+        if (-not $needsSpace) {
+            return [pscustomobject]@{
+                NeedsSpace = $false
+                Attempted  = $false
+                Sent       = $false
+                Reason     = 'no_trigger'
+            }
+        }
+    } elseif ($readStatus -eq 'Missing') {
+        if ($AllowLoadingSkipPulse -and ($effBootUtc -ne [DateTime]::MinValue) -and (($effNowUtc - $effBootUtc).TotalSeconds -ge $effBootFallbackSec)) {
+            $needsSpace = $true
+            $triggerReason = 'boot_fallback_missing_ready'
+        } else {
+            return [pscustomobject]@{
+                NeedsSpace = $false
+                Attempted  = $false
+                Sent       = $false
+                Reason     = 'ready_missing'
+            }
+        }
+    } else {
+        return [pscustomobject]@{
+            NeedsSpace = $false
+            Attempted  = $false
+            Sent       = $false
+            Reason     = 'ready_read_transient'
+        }
+    }
+
+    $lastPulseUtc = [DateTime]$effState['LastSpacePulseUtc']
+    if (($lastPulseUtc -ne [DateTime]::MinValue) -and (($effNowUtc - $lastPulseUtc).TotalSeconds -lt $effThrottleSec)) {
+        return [pscustomobject]@{
+            NeedsSpace = $true
+            Attempted  = $false
+            Sent       = $false
+            Reason     = 'throttled'
+        }
+    }
+
+    $targetHwnd = $Hwnd
+    if ($targetHwnd -eq [IntPtr]::Zero) {
+        if ($null -ne $ResolveHwndScript) {
+            $targetHwnd = ConvertTo-CpIntPtr (& $ResolveHwndScript $TargetPid $GameProcessName)
+        } elseif ($TargetPid -gt 0) {
+            $p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+            if ($null -ne $p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+                $targetHwnd = $p.MainWindowHandle
+            }
+        } else {
+            $p = Get-Process -Name $GameProcessName -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
+                Select-Object -First 1
+            if ($null -ne $p) {
+                $targetHwnd = $p.MainWindowHandle
+            }
+        }
+    }
+
+    if ($targetHwnd -eq [IntPtr]::Zero) {
+        return [pscustomobject]@{
+            NeedsSpace = $true
+            Attempted  = $false
+            Sent       = $false
+            Reason     = 'no_window'
+        }
+    }
+
+    $effState['LastSpacePulseUtc'] = $effNowUtc
+    $sent = $false
+    if ($null -ne $SendPulseScript) {
+        $sent = [bool](& $SendPulseScript $targetHwnd $TryActivate)
+    } else {
+        $sent = [bool](Send-CpSpacePulse -Hwnd $targetHwnd -TryActivate $TryActivate)
+    }
+
+    $finalReason = if ($sent) { $triggerReason } else { ("send_failed:{0}" -f $triggerReason) }
+    return [pscustomobject]@{
+        NeedsSpace = $true
+        Attempted  = $true
+        Sent       = $sent
+        Reason     = $finalReason
+    }
 }
 
 function New-CpContactSheetPng {
@@ -1079,16 +2058,15 @@ function Invoke-CpPruneSaveBackups {
             $protected.Add([System.IO.Path]::GetFullPath($pp)) | Out-Null
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($JournalPath) -and [System.IO.File]::Exists($JournalPath)) {
-        try {
-            $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($null -eq $jObj) { return 0 }
-            $jZip = [string](Get-CpJsonProp $jObj 'backupZipPath' '')
+    if (-not [string]::IsNullOrWhiteSpace($JournalPath)) {
+        $jRes = Read-CpJsonShared -Path $JournalPath
+        if ($jRes.Status -eq 'Ok') {
+            $jZip = [string](Get-CpJsonProp $jRes.Value 'backupZipPath' '')
             if (-not [string]::IsNullOrWhiteSpace($jZip)) {
                 $protected.Add([System.IO.Path]::GetFullPath($jZip)) | Out-Null
             }
-        } catch {
-            # Fail-closed on corrupt/transient active_save_journal.json
+        } elseif ($jRes.Status -ne 'Missing') {
+            # Fail-closed on corrupt/unreadable active_save_journal.json
             return 0
         }
     }
@@ -1123,17 +2101,14 @@ function Assert-CpHumanSaveGuardSafe {
     if ($runStartTicks -le 0) { return }
 
     $haFile = Join-Path $BrokerStateDir 'human_activity.json'
-    if ([System.IO.File]::Exists($haFile)) {
-        try {
-            $haObj = Get-Content -LiteralPath $haFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lastUnm = [int64](Get-CpJsonProp $haObj 'last_seen_unmanaged_utc_ticks' 0)
-            if ($lastUnm -ge $runStartTicks) {
-                throw "HUMAN_SAVE_GUARD: human_activity.json recorded unmanaged session ($lastUnm >= runStartUtcTicks $runStartTicks). Refusing save-journal replay."
-            }
-        } catch {
-            if ($_.Exception.Message -match 'HUMAN_SAVE_GUARD') { throw }
-            throw "HUMAN_SAVE_GUARD: failed to parse human_activity.json (fail-closed): $($_.Exception.Message)"
+    $haRes = Read-CpJsonShared -Path $haFile
+    if ($haRes.Status -eq 'Ok') {
+        $lastUnm = [int64](Get-CpJsonProp $haRes.Value 'last_seen_unmanaged_utc_ticks' 0)
+        if ($lastUnm -ge $runStartTicks) {
+            throw "HUMAN_SAVE_GUARD: human_activity.json recorded unmanaged session ($lastUnm >= runStartUtcTicks $runStartTicks). Refusing save-journal replay."
         }
+    } elseif ($haRes.Status -ne 'Missing') {
+        throw "HUMAN_SAVE_GUARD: failed to read human_activity.json ($($haRes.Status), fail-closed): $($haRes.Error)"
     }
 
     if ($WitnessedManagedCleanup) { return }
@@ -1142,13 +2117,13 @@ function Assert-CpHumanSaveGuardSafe {
     $jRunId = [string](Get-CpJsonProp $JournalObj 'runId' '')
     $matchedExitTicks = [int64]0
     $lmeFile = Join-Path $BrokerStateDir 'last_managed_exit.json'
-    if (-not [string]::IsNullOrWhiteSpace($jRunId) -and [System.IO.File]::Exists($lmeFile)) {
-        try {
-            $lmeObj = Get-Content -LiteralPath $lmeFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lmeRun = [string](Get-CpJsonProp $lmeObj 'run_id' '')
-            $lmeEx  = [int64](Get-CpJsonProp $lmeObj 'exit_utc_ticks' 0)
+    if (-not [string]::IsNullOrWhiteSpace($jRunId)) {
+        $lmeRes = Read-CpJsonShared -Path $lmeFile
+        if ($lmeRes.Status -eq 'Ok') {
+            $lmeRun = [string](Get-CpJsonProp $lmeRes.Value 'run_id' '')
+            $lmeEx  = [int64](Get-CpJsonProp $lmeRes.Value 'exit_utc_ticks' 0)
             if ($lmeRun -eq $jRunId -and $lmeEx -gt 0) { $matchedExitTicks = $lmeEx }
-        } catch {}
+        }
     }
 
     if ([System.IO.Directory]::Exists($SavedGamesDirNorm)) {
@@ -1198,7 +2173,14 @@ function Invoke-CpSaveJournalRecovery {
         $BrokerStateDir = (Resolve-CpBrokerPaths).StateDir
     }
 
-    $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $jRes = Read-CpJsonShared -Path $JournalPath
+    if ($jRes.Status -eq 'Missing') {
+        return [ordered]@{ Recovered = $false; Reason = 'NoJournal' }
+    }
+    if ($jRes.Status -ne 'Ok') {
+        throw "Fail-closed save journal recovery: failed to read '$JournalPath' ($($jRes.Status)): $($jRes.Error)"
+    }
+    $jObj = $jRes.Value
     $schema = [int](Get-CpJsonProp $jObj 'schemaVersion' 0)
     if ($null -eq $jObj -or $schema -ne 1) {
         throw "Fail-closed save journal recovery: invalid or missing schemaVersion (expected 1) in '$JournalPath'."
@@ -1360,7 +2342,9 @@ function Invoke-CpSaveJournalRecovery {
             $jRunId = [string](Get-CpJsonProp $jObj 'runId' '')
             try {
                 Write-CpLastManagedExit -RecordPath (Join-Path $BrokerStateDir 'last_managed_exit.json') -RunId $jRunId -SavesSettledUtcTicks ([int64][DateTime]::UtcNow.Ticks)
-            } catch {}
+            } catch {
+                Write-Warning ("Invoke-CpSaveJournalRecovery: Write-CpLastManagedExit failed: {0}" -f $_.Exception.Message)
+            }
             if (-not [string]::IsNullOrWhiteSpace($BackupsDir) -and $KeepBackupZips -ge 0) {
                 $null = Invoke-CpPruneSaveBackups -BackupsDir $BackupsDir -JournalPath $JournalPath -KeepLatest $KeepBackupZips
             }
@@ -1383,7 +2367,8 @@ function Get-CpWarmSessionStatus {
     )
     $bp = Resolve-CpBrokerPaths -BrokerRoot $BrokerRoot
     $wsPath = $bp.WarmSessionPath
-    if (-not [System.IO.File]::Exists($wsPath)) {
+    $wsRes = Read-CpJsonShared -Path $wsPath
+    if ($wsRes.Status -eq 'Missing') {
         return [ordered]@{
             exists      = $false
             isLive      = $false
@@ -1394,10 +2379,7 @@ function Get-CpWarmSessionStatus {
             session     = $null
         }
     }
-    $obj = $null
-    try {
-        $obj = Get-Content -LiteralPath $wsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    } catch {
+    if ($wsRes.Status -ne 'Ok') {
         return [ordered]@{
             exists      = $true
             isLive      = $false
@@ -1408,6 +2390,7 @@ function Get-CpWarmSessionStatus {
             session     = $null
         }
     }
+    $obj = $wsRes.Value
     $schema = [int](Get-CpJsonProp $obj 'schemaVersion' 0)
     $sPid   = [int](Get-CpJsonProp $obj 'serverPid' 0)
     $sTicks = [int64](Get-CpJsonProp $obj 'serverStartUtcTicks' 0)
@@ -1899,22 +2882,13 @@ function Read-CpNextWarmRequest {
     $files = @(Get-ChildItem -LiteralPath $bp.WarmIpcDir -Filter 'req_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
     foreach ($f in $files) {
         if ($f.Name -like '*.tmp.*') { continue }
-        try {
-            $raw = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
-            $obj = $raw | ConvertFrom-Json
+        $reqRes = Read-CpJsonShared -Path $f.FullName -MaxAttempts 4 -BaseDelayMs 20
+        if ($reqRes.Status -eq 'Ok') {
             Remove-CpFileWithRetry -Path $f.FullName
-            return $obj
-        } catch {
-            # Transient write or corrupt file: remove if unreadable after brief retry
-            Start-Sleep -Milliseconds 60
-            try {
-                $raw2 = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
-                $obj2 = $raw2 | ConvertFrom-Json
-                Remove-CpFileWithRetry -Path $f.FullName
-                return $obj2
-            } catch {
-                Remove-CpFileWithRetry -Path $f.FullName
-            }
+            return $reqRes.Value
+        }
+        if ($reqRes.Status -ne 'Missing') {
+            Remove-CpFileWithRetry -Path $f.FullName
         }
     }
     return $null
@@ -2013,15 +2987,8 @@ function Send-CpWarmRequest {
     $stopAcked = $false
     while ($sw.Elapsed.TotalSeconds -lt $effWait) {
         if ([System.IO.File]::Exists($resPath)) {
-            $resObj = $null
-            for ($attempt = 1; $attempt -le 5; $attempt++) {
-                try {
-                    $resObj = Get-Content -LiteralPath $resPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    break
-                } catch {
-                    Start-Sleep -Milliseconds 60
-                }
-            }
+            $resRead = Read-CpJsonShared -Path $resPath -MaxAttempts 6 -BaseDelayMs 25
+            $resObj = if ($resRead.Status -eq 'Ok') { $resRead.Value } else { $null }
             Remove-CpFileWithRetry -Path $resPath
             if ($null -eq $resObj) {
                 return [ordered]@{ ExitCode = 1; Error = 'Failed to parse warm IPC response JSON.'; Response = $null }
@@ -2076,37 +3043,35 @@ function Send-CpWarmRequest {
             $gameAlive = ($capGamePid -gt 0) -and (Test-CpProcessAliveExact -TargetPid $capGamePid -ExpectedCreationTicks $capGameTicks)
 
             $sessOwned = $false
-            if ([System.IO.File]::Exists($bp.WarmSessionPath)) {
-                try {
-                    $wsCur = Get-Content -LiteralPath $bp.WarmSessionPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $wsPid = [int](Get-CpJsonProp $wsCur 'serverPid' 0)
-                    $wsSid = [string](Get-CpJsonProp $wsCur 'sessionId' '')
-                    if (($capSrvPid -gt 0 -and $wsPid -eq $capSrvPid) -or (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $wsSid.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase))) {
-                        $sessOwned = $true
-                    }
-                } catch {
-                    # Treat unreadable mid-delete/replace file as still present until next poll
+            $wsRead = Read-CpJsonShared -Path $bp.WarmSessionPath
+            if ($wsRead.Status -eq 'Ok') {
+                $wsCur = $wsRead.Value
+                $wsPid = [int](Get-CpJsonProp $wsCur 'serverPid' 0)
+                $wsSid = [string](Get-CpJsonProp $wsCur 'sessionId' '')
+                if (($capSrvPid -gt 0 -and $wsPid -eq $capSrvPid) -or (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $wsSid.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase))) {
                     $sessOwned = $true
                 }
+            } elseif ($wsRead.Status -ne 'Missing') {
+                # Treat unreadable mid-delete/replace file as still present until next poll
+                $sessOwned = $true
             }
 
             $journalOwned = $false
-            if ([System.IO.File]::Exists($bp.ActiveJournalPath)) {
-                try {
-                    $jCur = Get-Content -LiteralPath $bp.ActiveJournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                    $jRunId = [string](Get-CpJsonProp $jCur 'runId' '')
-                    $jSgRaw = [string](Get-CpJsonProp $jCur 'savedGamesDir' '')
-                    $jSgNorm = if (-not [string]::IsNullOrWhiteSpace($jSgRaw)) { Normalize-CpFullDir $jSgRaw } else { '' }
-                    $jStartTicks = [int64](Get-CpJsonProp $jCur 'runStartUtcTicks' 0)
-                    if ((-not [string]::IsNullOrWhiteSpace($capJournalRunId) -and $jRunId.Equals($capJournalRunId, [System.StringComparison]::OrdinalIgnoreCase)) -or
-                        (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $jRunId.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase)) -or
-                        (-not [string]::IsNullOrWhiteSpace($capSavedNorm) -and -not [string]::IsNullOrWhiteSpace($jSgNorm) -and $jSgNorm.Equals($capSavedNorm, [System.StringComparison]::OrdinalIgnoreCase) -and $jStartTicks -gt 0 -and $jStartTicks -le $nowTicks)) {
-                        $journalOwned = $true
-                    }
-                } catch {
-                    # Treat unreadable mid-delete/replace journal as still present until next poll
+            $jRead = Read-CpJsonShared -Path $bp.ActiveJournalPath
+            if ($jRead.Status -eq 'Ok') {
+                $jCur = $jRead.Value
+                $jRunId = [string](Get-CpJsonProp $jCur 'runId' '')
+                $jSgRaw = [string](Get-CpJsonProp $jCur 'savedGamesDir' '')
+                $jSgNorm = if (-not [string]::IsNullOrWhiteSpace($jSgRaw)) { Normalize-CpFullDir $jSgRaw } else { '' }
+                $jStartTicks = [int64](Get-CpJsonProp $jCur 'runStartUtcTicks' 0)
+                if ((-not [string]::IsNullOrWhiteSpace($capJournalRunId) -and $jRunId.Equals($capJournalRunId, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                    (-not [string]::IsNullOrWhiteSpace($capSessionId) -and $jRunId.Equals($capSessionId, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                    (-not [string]::IsNullOrWhiteSpace($capSavedNorm) -and -not [string]::IsNullOrWhiteSpace($jSgNorm) -and $jSgNorm.Equals($capSavedNorm, [System.StringComparison]::OrdinalIgnoreCase) -and $jStartTicks -gt 0 -and $jStartTicks -le $nowTicks)) {
                     $journalOwned = $true
                 }
+            } elseif ($jRead.Status -ne 'Missing') {
+                # Treat unreadable mid-delete/replace journal as still present until next poll
+                $journalOwned = $true
             }
 
             if (-not $srvAlive -and -not $gameAlive -and -not $sessOwned -and -not $journalOwned) {
@@ -2171,7 +3136,11 @@ function Invoke-CpSwapWarmSaveFixture {
     }
     $savedNorm = Normalize-CpFullDir $SavedGamesDir
     $oldSlotDir = Normalize-CpFullDir (Join-Path $savedNorm $CurrentSlotName)
-    $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $jSwapRes = Read-CpJsonShared -Path $JournalPath
+    if ($jSwapRes.Status -ne 'Ok') {
+        throw "Cannot swap warm save fixture: failed to read journal '$JournalPath' ($($jSwapRes.Status)): $($jSwapRes.Error)"
+    }
+    $jObj = $jSwapRes.Value
     $schema = [int](Get-CpJsonProp $jObj 'schemaVersion' 0)
     if ($null -eq $jObj -or $schema -ne 1) {
         throw "Cannot swap warm save fixture: invalid journal schemaVersion ($schema)."
@@ -2268,7 +3237,9 @@ function Add-CpWarmPrestagedFixtures {
     }
 
     $savedNorm = Normalize-CpFullDir $SavedGamesDir
-    $jObj = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $jPreRes = Read-CpJsonShared -Path $JournalPath
+    if ($jPreRes.Status -ne 'Ok') { return $fixtureMap }
+    $jObj = $jPreRes.Value
     $schema = [int](Get-CpJsonProp $jObj 'schemaVersion' 0)
     if ($null -eq $jObj -or $schema -ne 1) { return $fixtureMap }
 
@@ -2351,6 +3322,7 @@ Export-ModuleMember -Function @(
     'Resolve-CpBrokerPaths',
     'Remove-CpFileWithRetry',
     'Remove-CpDirectoryWithRetry',
+    'Read-CpJsonShared',
     'Write-CpJsonAtomic',
     'Get-CpProcessCreationTicks',
     'Test-CpProcessAliveExact',
@@ -2362,10 +3334,13 @@ Export-ModuleMember -Function @(
     'Write-CpLastManagedExit',
     'Write-CpHumanActivityIfUnmanaged',
     'Test-CpProcessHangState',
+    'Get-CpForegroundWindowInfo',
+    'Test-CpForegroundUipiBlocked',
     'Invoke-CpForceForegroundWindow',
     'Send-CpSpacePulse',
     'Send-CpKeyPulse',
     'Capture-CpGameWindowPng',
+    'Invoke-CpAutoSkipSpaceIfNeeded',
     'New-CpContactSheetPng',
     'Invoke-CpPruneSaveBackups',
     'Invoke-CpSaveJournalRecovery',
